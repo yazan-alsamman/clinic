@@ -76,5 +76,8 @@ const clinicalSessionSchema = new mongoose.Schema(
 )
 
 clinicalSessionSchema.index({ billingItemId: 1 })
+/** تقارير الأقسام حسب الفترة (البشرة…) وسجل جلسات المريض */
+clinicalSessionSchema.index({ department: 1, businessDate: 1 })
+clinicalSessionSchema.index({ patientId: 1, department: 1, businessDate: -1 })
 
 export const ClinicalSession = mongoose.model('ClinicalSession', clinicalSessionSchema)

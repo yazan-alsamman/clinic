@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from 'react'
 import { api, ApiError } from '../api/client'
 import { useAuth } from '../context/AuthContext'
 import { useClinic } from '../context/ClinicContext'
+import { usePolling } from '../utils/usePolling'
 
 type DiscountRow = {
   billingItemId: string
@@ -72,7 +73,7 @@ type DashboardPayload = {
     totalRevenueSyp: number
     expensesTableSyp?: number
     labWorksTotalSyp?: number
-    /** مستهلكات جلسات الإجراءات العامة (تُطرح قبل عمولة الثلث) */
+    /** مستهلكات جلسات الإجراءات العامة (تُطرح قبل نسبة الطبيب) */
     generalConsumablesTotalSyp?: number
     totalExpensesSyp: number
     ayhamShareSyp?: number
@@ -244,11 +245,8 @@ export function GeneralFinanceDashboardPage() {
     void load()
   }, [load])
 
-  useEffect(() => {
-    if (!allowed) return
-    const id = window.setInterval(() => void load({ silent: true }), 8000)
-    return () => window.clearInterval(id)
-  }, [allowed, load])
+  /** كان كل 8 ثوانٍ (يمسح كل مخططات الأسنان في الخادم) — الآن كل 60 ثانية، بلا تراكم، ويتوقف والتبويب مخفي */
+  usePolling(() => load({ silent: true }), 60_000, allowed)
 
   useEffect(() => {
     if (!allowed) return
@@ -662,7 +660,8 @@ export function GeneralFinanceDashboardPage() {
                 {fmtSyp(data?.dental.generalConsumablesTotalSyp || 0)}
               </p>
               <p className="page-desc" style={{ margin: '0.35rem 0 0', fontSize: '0.78rem' }}>
-                عمولة الطبيب في الإجراءات العامة = (المحصّل في الجلسة − مستهلكاتها) ÷ 3، ومضمّنة في حصة كل طبيب أعلاه.
+                عمولة الطبيب في الإجراءات العامة = (المحصّل في الجلسة − مستهلكاتها) × نسبة الطبيب من الإعدادات، ومضمّنة في
+                حصة كل طبيب أعلاه. التقسيم الثلاثي لجلسات التقويم فقط.
               </p>
             </div>
           ) : null}

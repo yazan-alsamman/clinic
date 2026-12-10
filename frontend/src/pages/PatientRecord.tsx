@@ -34,6 +34,8 @@ import {
   splitLaserOfferAreaLabels,
   laserProcedureMatchesRemainingPackageAreas,
 } from '../data/laserFullBody'
+import { PatientFinancialAccountPanel } from '../components/PatientFinancialAccount'
+import { PatientSkinStats } from '../components/PatientSkinStats'
 import type { LaserCategory, Patient, Role } from '../types'
 
 type Tab =
@@ -2642,6 +2644,14 @@ export function PatientRecord() {
           </button>
         ))}
       </div>
+
+      {tab === 'overview' && id && (role === 'super_admin' || role === 'reception') && (
+        <div className="card" style={{ marginBottom: '1rem' }}>
+          <h3 style={{ marginTop: 0 }}>الحساب المالي</h3>
+          {/* نفس خدمة ملخص قائمة المرضى — الأرقام متطابقة؛ يُعاد التحميل عند كل فتح للتبويب */}
+          <PatientFinancialAccountPanel patientId={id} />
+        </div>
+      )}
 
       {tab === 'overview' && (
         <div className="card">
@@ -5694,6 +5704,9 @@ export function PatientRecord() {
               يُنشأ بند التحصيل تلقائياً عند حجز موعد البشرة حسب نوع الإجراء — يمكن تكميل الوصف والمواد من المستودع دون
               تغيير المبلغ.
             </p>
+            {id && (role === 'super_admin' || role === 'reception') ? (
+              <PatientSkinStats patientId={id} reloadKey={solSessions.length} />
+            ) : null}
             {solSessions.length === 0 ? (
               <p style={{ color: 'var(--text-muted)', margin: 0 }}>لا توجد جلسات بشرة مسجّلة.</p>
             ) : (

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from 'react'
 import { api, ApiError } from '../api/client'
 import { useAuth } from '../context/AuthContext'
 import { useClinic } from '../context/ClinicContext'
+import { usePolling } from '../utils/usePolling'
 
 type Period = 'daily' | 'monthly'
 
@@ -118,11 +119,8 @@ export function DermatologyFinancePage() {
     void load()
   }, [allowed, load])
 
-  useEffect(() => {
-    if (!allowed) return
-    const id = window.setInterval(() => void load({ silent: true }), 8000)
-    return () => window.clearInterval(id)
-  }, [allowed, load])
+  /** كان كل 8 ثوانٍ (يمسح كل مخططات الأسنان في الخادم) — الآن كل 60 ثانية، بلا تراكم، ويتوقف والتبويب مخفي */
+  usePolling(() => load({ silent: true }), 60_000, allowed)
 
   useEffect(() => {
     if (!allowed) return

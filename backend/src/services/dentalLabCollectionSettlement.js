@@ -244,11 +244,16 @@ export async function settleLabsForCollectedTreatment(patient, treatment, { bill
 }
 
 /** يسدّد مخابر الإجراءات المحصّلة سابقاً التي لم تُرحَّل بعد إلى حساب المخبر. */
-export async function syncCollectedDentalLabPayments() {
-  const paidItems = await BillingItem.find({ department: 'dental', status: 'paid' }).select('_id').lean()
+/** patientId: يقتصر على مريض واحد (بعد تسديد ذمة مريض لا داعي لمسح كل مخططات العيادة). */
+export async function syncCollectedDentalLabPayments({ patientId = null } = {}) {
+  const scope = patientId && mongoose.Types.ObjectId.isValid(String(patientId)) ? String(patientId) : null
+  const paidItems = await BillingItem.find({ department: 'dental', status: 'paid', ...(scope ? { patientId: scope } : {}) })
+    .select('_id')
+    .lean()
   const paidBillingIds = new Set(paidItems.map((x) => String(x._id)))
 
   const patients = await Patient.find({
+    ...(scope ? { _id: scope } : {}),
     $or: [
       { 'dentalChart.teeth.labWorks.0': { $exists: true } },
       { 'dentalChart.generalLabWorks.0': { $exists: true } },

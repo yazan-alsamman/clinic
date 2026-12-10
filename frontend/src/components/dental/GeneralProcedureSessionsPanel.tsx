@@ -22,7 +22,7 @@ function fmt(n: number) {
 }
 
 /**
- * جلسات الإجراء العام: لكل جلسة المحصّل فيها ومستهلكاتها والصافي وعمولة الطبيب (ثلث الصافي).
+ * جلسات الإجراء العام: لكل جلسة المحصّل فيها ومستهلكاتها والصافي وعمولة الطبيب (نسبته من الإعدادات × الصافي).
  * المستهلك يُضاف للجلسة المختارة فقط؛ الجلسة المغلقة لا تُعدّل إلا من مدير النظام مع سبب.
  */
 export function GeneralProcedureSessionsPanel({
@@ -129,11 +129,13 @@ export function GeneralProcedureSessionsPanel({
         <span>المتبقي {fmt(t.remainingSyp)}</span>
         <span>المستهلكات {fmt(t.consumablesSyp)}</span>
         <span>الصافي {fmt(t.netSyp)}</span>
-        <span>عمولة الطبيب (⅓) {fmt(t.sessionsCommissionSyp + t.unassignedCommissionSyp)}</span>
+        <span>
+          عمولة الطبيب ({view.sharePercent ?? 0}٪) {fmt(t.sessionsCommissionSyp + t.unassignedCommissionSyp)}
+        </span>
       </div>
       <p style={{ margin: '0 0 0.5rem', color: 'var(--text-muted)', fontSize: '0.78rem' }}>
-        عمولة كل جلسة = (المبلغ المحصّل في الجلسة − مستهلكات الجلسة) ÷ 3. لا تُحسب على السعر الكامل ولا على غير
-        المحصّل.
+        عمولة كل جلسة = (المبلغ المحصّل في الجلسة − مستهلكات الجلسة) × نسبة الطبيب من الإعدادات. الإجراء العام لا يُقسّم
+        على ثلاثة حتى لمريض لديه تقويم. لا تُحسب على السعر الكامل ولا على غير المحصّل.
       </p>
       {err ? <p style={{ color: 'var(--danger)', margin: '0 0 0.5rem' }}>{err}</p> : null}
 
@@ -336,7 +338,7 @@ export function GeneralProcedureSessionsPanel({
       {view.unassignedPayments.length > 0 ? (
         <p style={{ margin: '0 0 0.5rem', fontSize: '0.78rem', color: 'var(--text-muted)' }}>
           دفعات بلا جلسة بنفس اليوم: {view.unassignedPayments.map((p) => `${fmt(p.amountSyp)} (${p.paidAt})`).join('، ')} —
-          عمولتها ثلث المبلغ بلا خصم مستهلكات.
+          عمولتها نسبة الطبيب من المبلغ بلا خصم مستهلكات.
         </p>
       ) : null}
 

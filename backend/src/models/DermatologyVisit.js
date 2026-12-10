@@ -20,5 +20,7 @@ const dermatologyVisitSchema = new mongoose.Schema(
 )
 
 dermatologyVisitSchema.index({ businessDate: 1, createdAt: 1 })
+/** سجل المريض السريري */
+dermatologyVisitSchema.index({ patientId: 1, createdAt: -1 })
 
 export const DermatologyVisit = mongoose.model('DermatologyVisit', dermatologyVisitSchema)

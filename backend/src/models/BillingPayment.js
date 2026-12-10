@@ -43,5 +43,7 @@ const billingPaymentSchema = new mongoose.Schema(
 )
 
 billingPaymentSchema.index({ discountPercent: 1, receivedAt: -1 })
+/** المقبوضات حسب الفترة (تقارير الأقسام) */
+billingPaymentSchema.index({ receivedAt: -1 })
 
 export const BillingPayment = mongoose.model('BillingPayment', billingPaymentSchema)

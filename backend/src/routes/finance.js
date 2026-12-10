@@ -769,7 +769,6 @@ financeRouter.get('/dashboard', requireRoles('super_admin'), async (req, res) =>
         expensesTableSyp: dentalExp,
         labWorksTotalSyp: dentalLabs,
         generalConsumablesTotalSyp: dentalConsumables,
-        generalCashSharePercent: dentalChart.generalCashSharePercent,
         totalExpensesSyp: Math.round(dentalExp + dentalLabs + dentalConsumables),
         ayhamShareSyp: dentalChart.ayhamShareSyp,
         iyadShareSyp: dentalChart.iyadShareSyp,

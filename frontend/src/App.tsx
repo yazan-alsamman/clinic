@@ -46,6 +46,7 @@ const DermatologyCreateSessionPage = lazyPage(
 )
 const DermatologyFinancePage = lazyPage(() => import('./pages/DermatologyFinancePage'), 'DermatologyFinancePage')
 const AdminSkinProceduresPage = lazyPage(() => import('./pages/AdminSkinProceduresPage'), 'AdminSkinProceduresPage')
+const SkinAnalyticsPage = lazyPage(() => import('./pages/SkinAnalyticsPage'), 'SkinAnalyticsPage')
 const AdminClinicSessionsPage = lazyPage(() => import('./pages/AdminClinicSessionsPage'), 'AdminClinicSessionsPage')
 const AdminDentalClinicsPage = lazyPage(() => import('./pages/AdminDentalClinicsPage'), 'AdminDentalClinicsPage')
 const AdminDentalPatientsPage = lazyPage(
@@ -126,6 +127,7 @@ export default function App() {
                 <Route path="/admin/users" element={<AdminUsers />} />
                 <Route path="/admin/doctor-shares" element={<AdminDoctorSharesPage />} />
                 <Route path="/admin/skin-procedures" element={<AdminSkinProceduresPage />} />
+                <Route path="/admin/skin-analytics" element={<SkinAnalyticsPage />} />
                 <Route path="/admin/clinic-sessions" element={<AdminClinicSessionsPage />} />
                 <Route path="/admin/dental-clinics" element={<AdminDentalClinicsPage />} />
                 <Route path="/admin/dental-patients" element={<AdminDentalPatientsPage />} />
