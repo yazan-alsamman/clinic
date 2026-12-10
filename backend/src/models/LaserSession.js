@@ -53,6 +53,9 @@ const laserSessionSchema = new mongoose.Schema(
 )
 
 laserSessionSchema.index({ patientId: 1, createdAt: -1 })
+/** يُبحث بهما عند كل تحميل لشاشة التحصيل وعند كل دفعة (كانا بلا فهرس = مسح كامل للمجموعة) */
+laserSessionSchema.index({ billingItemId: 1 }, { sparse: true })
+laserSessionSchema.index({ clinicalSessionId: 1 }, { sparse: true })
 
 export const LaserSession = mongoose.model('LaserSession', laserSessionSchema)
 export { LASER_TYPES }

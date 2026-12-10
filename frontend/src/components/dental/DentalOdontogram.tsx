@@ -136,28 +136,64 @@ export function DentalOdontogram({ patientId, canEdit }: Props) {
     void load()
   }, [load])
 
+  /**
+   * الحفظ متسلسل: طلب واحد فقط في كل لحظة. أي تعديل أثناء طلب قيد التنفيذ يُحفظ بعده
+   * (وليس بالتوازي معه) — كان الحفظ اليدوي للإجراء + الحفظ التلقائي بعد 700ms يرسلان نفس التاج مرتين.
+   */
+  const teethMapRef = useRef(teethMap)
+  teethMapRef.current = teethMap
+  const editVersion = useRef(0)
+  const inFlight = useRef(false)
+  const resaveRequested = useRef(false)
+
+  const clearAutosaveTimer = useCallback(() => {
+    if (saveTimer.current) {
+      clearTimeout(saveTimer.current)
+      saveTimer.current = null
+    }
+  }, [])
+
   const persist = useCallback(
-    async (map: Map<number, DentalToothState>) => {
+    async (okMessage = 'تم حفظ المخطط') => {
       if (!canEdit) return
+      clearAutosaveTimer()
+      if (inFlight.current) {
+        resaveRequested.current = true
+        return
+      }
+      inFlight.current = true
       setSaving(true)
       setErr('')
       setOk('')
+      let again = false
       try {
+        const sentVersion = editVersion.current
         const data = await api<{ chart: DentalChartDto }>(`/api/dental/chart/${encodeURIComponent(patientId)}`, {
           method: 'PUT',
-          body: JSON.stringify({ teeth: chartTeethPayload(map) }),
+          body: JSON.stringify({ teeth: chartTeethPayload(teethMapRef.current) }),
         })
-        skipNextAutosave.current = true
-        setTeethMap(teethMapFromChart(data.chart?.teeth || []))
-        setDirty(false)
-        setOk('تم حفظ المخطط')
+        if (editVersion.current === sentVersion && !resaveRequested.current) {
+          skipNextAutosave.current = true
+          setTeethMap(teethMapFromChart(data.chart?.teeth || []))
+          setDirty(false)
+          setOk(okMessage)
+        } else {
+          /** تعديلات وصلت أثناء الطلب: لا نكتب فوقها — نحفظها بطلب لاحق (الخادم يطابق الإجراءات الجديدة بمفتاحها) */
+          again = true
+        }
       } catch (e: unknown) {
         setErr(e instanceof ApiError ? e.message : 'تعذر حفظ المخطط')
       } finally {
+        inFlight.current = false
         setSaving(false)
+        if (resaveRequested.current) {
+          resaveRequested.current = false
+          again = true
+        }
       }
+      if (again) void persist(okMessage)
     },
-    [canEdit, patientId],
+    [canEdit, patientId, clearAutosaveTimer],
   )
 
   useEffect(() => {
@@ -166,14 +202,14 @@ export function DentalOdontogram({ patientId, canEdit }: Props) {
       return
     }
     if (!dirty || !canEdit) return
-    if (saveTimer.current) clearTimeout(saveTimer.current)
+    clearAutosaveTimer()
     saveTimer.current = setTimeout(() => {
-      void persist(teethMap)
+      void persist()
     }, 700)
     return () => {
-      if (saveTimer.current) clearTimeout(saveTimer.current)
+      clearAutosaveTimer()
     }
-  }, [teethMap, dirty, canEdit, persist])
+  }, [teethMap, dirty, canEdit, persist, clearAutosaveTimer])
 
   const updateTooth = useCallback(
     (fdi: number, updater: (prev: DentalToothState) => DentalToothState) => {
@@ -183,6 +219,7 @@ export function DentalOdontogram({ patientId, canEdit }: Props) {
         next.set(fdi, updater(cur))
         return next
       })
+      editVersion.current += 1
       if (canEdit) {
         setDirty(true)
         setOk('')
@@ -360,38 +397,21 @@ export function DentalOdontogram({ patientId, canEdit }: Props) {
       if (panelFdi == null) return
       const fdi = panelFdi
       const { treatments, labWorks } = payload
-      setTeethMap((prev) => {
-        const next = new Map(prev)
-        const cur = next.get(fdi)
-        if (!cur) return prev
-        next.set(fdi, { ...cur, treatments, labWorks })
-        return next
-      })
+      const next = new Map(teethMapRef.current)
+      const cur = next.get(fdi)
+      if (cur) next.set(fdi, { ...cur, treatments, labWorks })
+      /** الحالة الأحدث فوراً في المرجع حتى يرسلها الحفظ الآن — بلا مؤقت حفظ تلقائي موازٍ */
+      teethMapRef.current = next
+      editVersion.current += 1
+      clearAutosaveTimer()
+      skipNextAutosave.current = true
+      setTeethMap(next)
       setDirty(true)
       setPanelFdi(null)
-
       if (!canEdit) return
-      setSaving(true)
-      setErr('')
-      try {
-        const map = new Map(teethMap)
-        const cur = map.get(fdi)
-        if (cur) map.set(fdi, { ...cur, treatments, labWorks })
-        const data = await api<{ chart: DentalChartDto }>(`/api/dental/chart/${encodeURIComponent(patientId)}`, {
-          method: 'PUT',
-          body: JSON.stringify({ teeth: chartTeethPayload(map) }),
-        })
-        skipNextAutosave.current = true
-        setTeethMap(teethMapFromChart(data.chart?.teeth || []))
-        setDirty(false)
-        setOk('تم حفظ إجراءات السن والمخابر')
-      } catch (e: unknown) {
-        setErr(e instanceof ApiError ? e.message : 'تعذر حفظ الإجراء')
-      } finally {
-        setSaving(false)
-      }
+      await persist('تم حفظ إجراءات السن والمخابر')
     },
-    [panelFdi, canEdit, teethMap, patientId],
+    [panelFdi, canEdit, persist, clearAutosaveTimer],
   )
 
   const tooltip = useMemo(() => {
@@ -499,7 +519,7 @@ export function DentalOdontogram({ patientId, canEdit }: Props) {
               className="btn btn-ghost"
               style={{ fontSize: '0.78rem', marginInlineStart: 'auto' }}
               disabled={saving || !dirty}
-              onClick={() => void persist(teethMap)}
+              onClick={() => void persist()}
             >
               {saving ? 'جاري الحفظ…' : dirty ? 'حفظ الآن' : 'محفوظ'}
             </button>

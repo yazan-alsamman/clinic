@@ -22,10 +22,14 @@ type ClinicSummary = {
   shareSyp: number
   sharePercent?: number
   netToClinicSyp: number
-  /** الإجراءات العامة (قاعدة الجلسات): المحصّل − المستهلكات، عمولة ⅓ */
+  /** الإجراءات العامة (قاعدة الجلسات): المحصّل − المستهلكات، × نسبة الطبيب (لا تقسيم على ثلاثة) */
   generalCashBaseSyp?: number
   cashRuleCollectedSyp?: number
   cashRuleConsumablesSyp?: number
+  /** جلسات التقويم (قاعدة الجلسات): المحصّل − مستلزمات الجلسات، بالتقسيم الثلاثي */
+  orthoRuleCollectedSyp?: number
+  orthoRuleSuppliesSyp?: number
+  orthoSharePercent?: number
 }
 
 type SessionRow = {
@@ -275,7 +279,13 @@ export function AdminDentalClinicsPage() {
                 {(c.cashRuleCollectedSyp || 0) !== 0 || (c.cashRuleConsumablesSyp || 0) !== 0 ? (
                   <p style={{ margin: '0.2rem 0 0', fontSize: '0.76rem', color: 'var(--text-muted)' }}>
                     منها إجراءات عامة: (محصّل {fmtSyp(c.cashRuleCollectedSyp || 0)} − مستهلكات{' '}
-                    {fmtSyp(c.cashRuleConsumablesSyp || 0)}) ÷ 3
+                    {fmtSyp(c.cashRuleConsumablesSyp || 0)}) × {c.sharePercent ?? 0}٪
+                  </p>
+                ) : null}
+                {(c.orthoRuleCollectedSyp || 0) !== 0 || (c.orthoRuleSuppliesSyp || 0) !== 0 ? (
+                  <p style={{ margin: '0.2rem 0 0', fontSize: '0.76rem', color: 'var(--text-muted)' }}>
+                    منها جلسات تقويم: (محصّل {fmtSyp(c.orthoRuleCollectedSyp || 0)} − مستلزمات{' '}
+                    {fmtSyp(c.orthoRuleSuppliesSyp || 0)}) × {c.orthoSharePercent ?? 33.3333}٪ (تقسيم ثلاثي)
                   </p>
                 ) : null}
               </button>
