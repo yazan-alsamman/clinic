@@ -6,13 +6,23 @@ function money(n) {
   return Math.max(0, Math.round(Number(n) || 0))
 }
 
+/** آخر تشغيل لكل يوم — شاشة التحصيل تُحمَّل بعد كل دفعة، والإصلاح لا يلزم في كل مرة */
+const lastRunAt = new Map()
+const THROTTLE_MS = 30_000
+
 /**
  * جلسات عليها رسم أو باكج بلا بند تحصيل معلّق لا تظهر في شاشة التحصيل
  * بينما الملف يعرض المستحق كمعلّق. نُنشئ البند الناقص ونملأ المبلغ إن كان صفراً.
+ *
+ * أداء: كان يُنفّذ استعلاماً أو اثنين لكل جلسة بالتتابع (حتى ~600 رحلة لقاعدة البيانات) عند كل
+ * تحميل لشاشة التحصيل. الآن: استعلامان مجمّعان، وكتابة فقط عند وجود نقص فعلي، ومرة كل 30 ثانية لكل يوم.
  */
-export async function repairUnbilledSessions(businessDate) {
+export async function repairUnbilledSessions(businessDate, { force = false } = {}) {
   const end = isValidYmd(businessDate) ? businessDate : null
   if (!end) return { created: 0, updated: 0 }
+  const now = Date.now()
+  if (!force && now - (lastRunAt.get(end) || 0) < THROTTLE_MS) return { created: 0, updated: 0, skipped: true }
+  lastRunAt.set(end, now)
   const start = addCalendarDaysYmd(end, -45)
   const sessions = await ClinicalSession.find({
     businessDate: { $gte: start, $lte: end },
@@ -22,6 +32,14 @@ export async function repairUnbilledSessions(businessDate) {
     .sort({ createdAt: -1 })
     .limit(300)
     .lean()
+
+  const csIds = sessions.map((cs) => cs._id)
+  const linkedIds = sessions.map((cs) => cs.billingItemId).filter(Boolean)
+  const existing = csIds.length
+    ? await BillingItem.find({ $or: [{ clinicalSessionId: { $in: csIds } }, { _id: { $in: linkedIds } }] })
+    : []
+  const itemById = new Map(existing.map((bi) => [String(bi._id), bi]))
+  const itemByCs = new Map(existing.map((bi) => [String(bi.clinicalSessionId), bi]))
 
   let created = 0
   let updated = 0
@@ -33,8 +51,8 @@ export async function repairUnbilledSessions(businessDate) {
     if (!(fee > 0) && !(feeUsd > 0) && !(packageSession && onSelectedDay)) continue
 
     let bi = null
-    if (cs.billingItemId) bi = await BillingItem.findById(cs.billingItemId)
-    if (!bi) bi = await BillingItem.findOne({ clinicalSessionId: cs._id })
+    if (cs.billingItemId) bi = itemById.get(String(cs.billingItemId)) || null
+    if (!bi) bi = itemByCs.get(String(cs._id)) || null
     if (bi && (bi.status === 'paid' || bi.status === 'cancelled')) {
       if (cs.billingItemId && String(cs.billingItemId) !== String(bi._id)) {
         await ClinicalSession.updateOne({ _id: cs._id }, { $set: { billingItemId: bi._id } })

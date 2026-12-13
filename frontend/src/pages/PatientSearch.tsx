@@ -3,6 +3,7 @@ import { Link, useNavigate } from 'react-router-dom'
 import { api, ApiError } from '../api/client'
 import { useAuth } from '../context/AuthContext'
 import type { Patient } from '../types'
+import { PatientAccountBadge } from '../components/PatientFinancialAccount'
 
 type Dept = 'laser' | 'dermatology' | 'dental'
 
@@ -290,6 +291,7 @@ export function PatientSearch() {
                       )}
                     </div>
                   </div>
+                  <PatientAccountBadge account={p.account} />
                 </Link>
                 {canDeletePatients ? (
                   <button

@@ -159,16 +159,26 @@ async function resolveProviderAssignment({
 
 const PATIENT_DEPARTMENTS = ['laser', 'dermatology', 'dental', 'solarium', 'skin']
 
-async function deleteSkinBillingForScheduleSlotId(slotId) {
-  if (!slotId) return
+/**
+ * إزالة جلسة/بند البشرة غير المحصّل المرتبط بموعد (عند الإلغاء أو التعديل).
+ * جلسة محصّلة (مدفوعة كلياً أو جزئياً) سجل مالي — لا تُحذف أبداً ولا يُعاد إنشاؤها
+ * (كان تعديل موعد مدفوع يحذف الدفعة المسجلة ويُنشئ بند تحصيل جديداً = تحصيل مزدوج).
+ */
+export async function deleteSkinBillingForScheduleSlotId(slotId) {
+  if (!slotId) return { deleted: false }
   const prev = await ClinicalSession.findOne({ scheduleSlotId: slotId })
-  if (!prev?._id) return
+  if (!prev?._id) return { deleted: false }
+  const items = await BillingItem.find({ clinicalSessionId: prev._id }).select('_id status paymentId').lean()
+  if (items.some((bi) => bi.status === 'paid' || bi.paymentId)) return { deleted: false, keptPaid: true }
   await BillingItem.deleteMany({ clinicalSessionId: prev._id })
   await ClinicalSession.deleteOne({ _id: prev._id })
+  return { deleted: true }
 }
 
 async function syncSkinAppointmentBillingForSlot(slot, reqUser) {
-  await deleteSkinBillingForScheduleSlotId(slot._id)
+  const removed = await deleteSkinBillingForScheduleSlotId(slot._id)
+  /** الجلسة محصّلة سابقاً: تبقى كما هي ولا يُنشأ بند ثانٍ لنفس الموعد */
+  if (removed?.keptPaid) return { ok: true, keptPaid: true }
   if (String(slot.serviceType) !== 'skin' || !slot.patientId) return { ok: true }
   const proc = String(slot.procedureType || '').trim()
   if (!proc) return { ok: true }

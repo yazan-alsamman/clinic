@@ -18,7 +18,18 @@ import {
   DENTAL_ELIAS_VIRTUAL_ID,
   resolveDentalProviderFields,
 } from '../services/dentalDoctorConstants.js'
-import { listDentalClinicSessions, listDentalPatientsAccounts } from '../services/dentalFinanceShares.js'
+import {
+  generalTreatmentSharePercent,
+  listDentalClinicSessions,
+  listDentalPatientsAccounts,
+} from '../services/dentalFinanceShares.js'
+import { loadDoctorShareContext } from '../services/doctorShareSettings.js'
+import {
+  ORTHO_SESSION_RULE,
+  buildOrthoCaseSessionsView,
+  isOrthoSessionRule,
+  orthoDoctorRatio,
+} from '../services/orthoSessions.js'
 import { deleteDentalTreatmentFully } from '../services/deleteDentalTreatment.js'
 import {
   deleteOrthodonticCaseFully,
@@ -45,6 +56,7 @@ import {
   removeConsumable,
 } from '../services/generalProcedureSessions.js'
 import { round6 } from '../utils/money.js'
+import { withKeyedLock } from '../utils/keyedMutex.js'
 
 export const dentalRouter = Router()
 dentalRouter.use(authMiddleware, loadBusinessDay)
@@ -237,6 +249,9 @@ function normalizeTreatment(raw) {
   out.generalAnesthesiaUsdSypRate = gaEnabled ? gaRate : 0
   if (t._id) out._id = t._id
   else if (t.id && mongoose.Types.ObjectId.isValid(String(t.id))) out._id = t.id
+  /** مفتاح العميل الثابت لإجراء لم يحصل بعد على _id (مثل t-…) — يمنع إنشاء نسخة ثانية عند إعادة الإرسال */
+  const clientKeyRaw = String(t.clientKey || (!out._id && t.id ? t.id : '') || '').trim()
+  if (clientKeyRaw) out.clientKey = clientKeyRaw.slice(0, 80)
   const billingRaw = t.billingItemId != null ? String(t.billingItemId).trim() : ''
   if (billingRaw && mongoose.Types.ObjectId.isValid(billingRaw)) out.billingItemId = billingRaw
   const csRaw = t.clinicalSessionId != null ? String(t.clinicalSessionId).trim() : ''
@@ -273,7 +288,7 @@ function normalizeTreatmentsList(row, fallbackUsdSypRate = 0) {
   return list
 }
 
-function treatmentToDto(t, billingMap) {
+function treatmentToDto(t, billingMap, ctx = null) {
   const n = normalizeTreatment(t)
   const rawPays = Array.isArray(t?.payments) ? t.payments : []
   const isElias = String(n.providerKey || '') === DENTAL_ELIAS_PROVIDER_KEY
@@ -307,7 +322,9 @@ function treatmentToDto(t, billingMap) {
       sessionId: rawPays[idx]?.sessionId ? String(rawPays[idx].sessionId) : null,
     })),
     commissionRule: isCashSessionRule(t) ? GENERAL_PROCEDURE_COMMISSION_RULE : '',
-    sessionsView: isCashSessionRule(t) ? buildGeneralTreatmentSessionsView(t) : null,
+    sessionsView: isCashSessionRule(t)
+      ? buildGeneralTreatmentSessionsView(t, { sharePercent: ctx ? generalTreatmentSharePercent(t, ctx) : 0 })
+      : null,
     generalAnesthesia: Boolean(n.generalAnesthesia),
     generalAnesthesiaAmountSyp: Math.max(0, Math.round(Number(n.generalAnesthesiaAmountSyp) || 0)),
     generalAnesthesiaAmountUsd: Math.max(0, round6(Number(n.generalAnesthesiaAmountUsd) || 0)),
@@ -473,12 +490,16 @@ function normalizeOrthoSupply(row, fallbackUsdSypRate = 0) {
   if (!(amountUsd > 0)) costUsdSypRate = 0
   if (!name && !(amountSyp > 0) && !(amountUsd > 0)) return null
   const businessDate = normalizeYmd(row?.businessDate, todayBusinessDate())
+  const quantity = Math.max(0, Math.round((Number(row?.quantity) || 0) * 1000) / 1000) || 1
+  const installmentRaw = row?.installmentId != null ? String(row.installmentId).trim() : ''
   const item = {
     name: name || 'مستلزم',
+    quantity,
     amountSyp,
     amountUsd,
     costUsdSypRate,
     businessDate,
+    installmentId: mongoose.Types.ObjectId.isValid(installmentRaw) ? installmentRaw : null,
   }
   if (row?._id) item._id = row._id
   if (row?.id && mongoose.Types.ObjectId.isValid(String(row.id))) item._id = row.id
@@ -521,7 +542,7 @@ function diffOrthoSupplies(prevCases, nextCases) {
   return out
 }
 
-function normalizeOrthodonticCases(raw, fallbackUsdSypRate = 0) {
+export function normalizeOrthodonticCases(raw, fallbackUsdSypRate = 0) {
   if (!Array.isArray(raw)) return []
   const out = []
   for (const row of raw) {
@@ -549,10 +570,20 @@ function normalizeOrthodonticCases(raw, fallbackUsdSypRate = 0) {
       if (installments.length >= 80) break
     }
     const supplies = []
+    const instIds = new Set(installments.filter((x) => x._id).map((x) => String(x._id)))
     for (const s of row?.supplies || []) {
       const n = normalizeOrthoSupply(s, fallbackUsdSypRate)
-      if (n) supplies.push(n)
-      if (supplies.length >= 80) break
+      if (n) {
+        /** مستلزم مربوط بجلسة غير موجودة في هذه الحالة → يبقى بلا ربط بدل ربط خاطئ */
+        if (n.installmentId && !instIds.has(String(n.installmentId))) n.installmentId = null
+        /** تاريخ مستلزم الجلسة = تاريخ الجلسة نفسها */
+        if (n.installmentId) {
+          const inst = installments.find((x) => String(x._id) === String(n.installmentId))
+          if (inst?.businessDate) n.businessDate = inst.businessDate
+        }
+        supplies.push(n)
+      }
+      if (supplies.length >= 200) break
     }
     const title = String(row?.title || 'تقويم').trim().slice(0, 200) || 'تقويم'
     const notes = String(row?.notes || '').trim().slice(0, 2000)
@@ -597,13 +628,18 @@ function normalizeOrthodonticCases(raw, fallbackUsdSypRate = 0) {
   return out
 }
 
-function mergePreviousOrthoBillingLinks(prevList, nextList) {
+export function mergePreviousOrthoBillingLinks(prevList, nextList) {
   const prevById = new Map()
   for (const c of prevList || []) {
     if (c?._id) prevById.set(String(c._id), c)
   }
   for (const c of nextList || []) {
     const prevCase = c._id ? prevById.get(String(c._id)) : null
+    /**
+     * قاعدة الحساب يديرها الخادم فقط: حالة جديدة → جلسات التقويم (التقسيم الثلاثي على صافي كل جلسة)،
+     * حالة موجودة تبقى على قاعدتها (لا يُعاد احتساب الحالات القديمة بصمت).
+     */
+    c.commissionRule = prevCase ? String(prevCase.commissionRule || '') : ORTHO_SESSION_RULE
     const prevInstById = new Map()
     for (const inst of prevCase?.installments || []) {
       if (inst?._id) prevInstById.set(String(inst._id), inst)
@@ -648,9 +684,20 @@ function orthoInstallmentToDto(inst, billingMap) {
   }
 }
 
-function orthodonticCaseToDto(c, billingMap) {
+function orthodonticCaseToDto(c, billingMap, ctx = null) {
   const isElias = String(c?.providerKey || '') === DENTAL_ELIAS_PROVIDER_KEY
+  const sessionRule = isOrthoSessionRule(c)
   return {
+    commissionRule: sessionRule ? ORTHO_SESSION_RULE : '',
+    /** السجل المالي لكل جلسة (حالات قاعدة الجلسات) — ملخص للعرض فقط */
+    sessionsView: sessionRule
+      ? buildOrthoCaseSessionsView(c, {
+          doctorRatio: orthoDoctorRatio({
+            isElias,
+            eliasPercent: ctx?.settings?.virtualProviders?.elias ?? 0,
+          }),
+        })
+      : null,
     id: c?._id ? String(c._id) : undefined,
     title: String(c?.title || 'تقويم').trim() || 'تقويم',
     doctorName: String(c?.doctorName || '').trim(),
@@ -672,6 +719,8 @@ function orthodonticCaseToDto(c, billingMap) {
     supplies: (Array.isArray(c?.supplies) ? c.supplies : []).map((s) => ({
       id: s?._id ? String(s._id) : undefined,
       name: String(s?.name || '').trim() || 'مستلزم',
+      quantity: Math.max(0, Number(s?.quantity) || 0) || 1,
+      installmentId: s?.installmentId ? String(s.installmentId) : null,
       amountSyp: Math.max(0, Math.round(Number(s?.amountSyp) || 0)),
       amountUsd: Math.max(0, round6(Number(s?.amountUsd) || 0)),
       costUsdSypRate: Math.max(0, Number(s?.costUsdSypRate) || 0),
@@ -680,13 +729,13 @@ function orthodonticCaseToDto(c, billingMap) {
   }
 }
 
-function chartToDto(chart, billingMap) {
+function chartToDto(chart, billingMap, ctx = null) {
   if (!chart) return emptyDentalChartDto()
   return {
     teeth: (chart.teeth || []).map((t) => {
       let treatmentsRaw = Array.isArray(t.treatments) ? t.treatments : []
       if (!treatmentsRaw.length && t.treatment) treatmentsRaw = [t.treatment]
-      const treatments = treatmentsRaw.map((x) => treatmentToDto(x, billingMap))
+      const treatments = treatmentsRaw.map((x) => treatmentToDto(x, billingMap, ctx))
       const labWorks = (Array.isArray(t.labWorks) ? t.labWorks : []).map((x) => labWorkToDto(x))
       return {
         fdi: Number(t.fdi),
@@ -707,13 +756,13 @@ function chartToDto(chart, billingMap) {
       }
     }),
     generalTreatments: (Array.isArray(chart.generalTreatments) ? chart.generalTreatments : []).map((x) =>
-      treatmentToDto(x, billingMap),
+      treatmentToDto(x, billingMap, ctx),
     ),
     generalLabWorks: (Array.isArray(chart.generalLabWorks) ? chart.generalLabWorks : []).map((x) =>
       labWorkToDto(x),
     ),
     orthodonticCases: (Array.isArray(chart.orthodonticCases) ? chart.orthodonticCases : []).map((x) =>
-      orthodonticCaseToDto(x, billingMap),
+      orthodonticCaseToDto(x, billingMap, ctx),
     ),
     updatedAt: chart.updatedAt ? new Date(chart.updatedAt).toISOString() : null,
     updatedBy: chart.updatedBy ? String(chart.updatedBy) : null,
@@ -737,17 +786,53 @@ async function chartToDtoEnriched(chart) {
     }
   }
   const { billingStatusByItemIds } = await import('../services/dentalChartBilling.js')
-  const billingMap = await billingStatusByItemIds(ids)
-  return chartToDto(chart, billingMap)
+  const needsShares =
+    (chart?.generalTreatments || []).some((tr) => isCashSessionRule(tr)) ||
+    (chart?.orthodonticCases || []).some((c) => isOrthoSessionRule(c))
+  const [billingMap, ctx] = await Promise.all([
+    billingStatusByItemIds(ids),
+    needsShares ? loadDoctorShareContext() : Promise.resolve(null),
+  ])
+  return chartToDto(chart, billingMap, ctx)
 }
 
-function mergePreviousBillingLinks(prevTeeth, nextTeeth) {
+/**
+ * إجراء جديد بلا _id لكن بمفتاح عميل سبق حفظه (طلب مكرر: حفظ تلقائي + يدوي، أو إعادة محاولة بعد انقطاع)
+ * يأخذ _id الإجراء المحفوظ نفسه بدل أن يُنشأ إجراء ثانٍ وبند تحصيل ثانٍ.
+ * إجراءان حقيقيان (تاجان مقصودان) لهما مفتاحان مختلفان فلا يُدمجان.
+ */
+export function reuseTreatmentIdsByClientKey(prevTreatments, nextTreatments) {
+  const prevByKey = new Map()
+  for (const tr of prevTreatments || []) {
+    const key = String(tr?.clientKey || '').trim()
+    if (key && tr?._id && !prevByKey.has(key)) prevByKey.set(key, tr)
+  }
+  const usedIds = new Set(
+    (nextTreatments || []).filter((tr) => tr?._id).map((tr) => String(tr._id)),
+  )
+  for (const tr of nextTreatments || []) {
+    if (!tr || tr._id) continue
+    const key = String(tr.clientKey || '').trim()
+    if (!key) continue
+    const prev = prevByKey.get(key)
+    if (!prev || usedIds.has(String(prev._id))) continue
+    tr._id = prev._id
+    usedIds.add(String(prev._id))
+  }
+  return nextTreatments
+}
+
+export function mergePreviousBillingLinks(prevTeeth, nextTeeth) {
   const prevById = new Map()
   for (const tooth of prevTeeth || []) {
     for (const tr of tooth.treatments || []) {
       if (tr._id) prevById.set(String(tr._id), tr)
     }
   }
+  reuseTreatmentIdsByClientKey(
+    (prevTeeth || []).flatMap((t) => t.treatments || []),
+    (nextTeeth || []).flatMap((t) => t.treatments || []),
+  )
   for (const tooth of nextTeeth || []) {
     for (const tr of tooth.treatments || []) {
       const id = tr._id ? String(tr._id) : ''
@@ -773,12 +858,13 @@ export function mergePreviousGeneralBillingLinks(prevList, nextList) {
   for (const tr of prevList || []) {
     if (tr._id) prevById.set(String(tr._id), tr)
   }
+  reuseTreatmentIdsByClientKey(prevList, nextList)
   for (const tr of nextList || []) {
     const id = tr._id ? String(tr._id) : ''
     const prev = id ? prevById.get(id) : null
     /**
      * الجلسات ومستهلكاتها وقاعدة العمولة يديرها الخادم فقط (لا تُقبل من حفظ المخطط الكامل).
-     * إجراء عام جديد → قاعدة الجلسات (المحصّل − المستهلكات) ÷ 3؛ السجلات السابقة تبقى على قاعدتها.
+     * إجراء عام جديد → قاعدة الجلسات (المحصّل − المستهلكات) × نسبة الطبيب؛ السجلات السابقة تبقى على قاعدتها.
      */
     if (prev) {
       tr.commissionRule = String(prev.commissionRule || '')
@@ -816,7 +902,7 @@ function normalizeGeneralTreatments(raw, fallbackUsdSypRate = 0) {
   return list
 }
 
-function normalizeChartTeeth(rawTeeth, fallbackUsdSypRate = 0) {
+export function normalizeChartTeeth(rawTeeth, fallbackUsdSypRate = 0) {
   if (!Array.isArray(rawTeeth)) return []
   const byFdi = new Map()
   for (const row of rawTeeth) {
@@ -1483,11 +1569,16 @@ dentalRouter.delete(
 )
 
 dentalRouter.put('/chart/:patientId', requireActiveDay, async (req, res) => {
+  if (!DENTAL_CHART_WRITE.includes(req.user.role)) {
+    res.status(403).json({ error: 'لا صلاحية لتعديل مخطط الأسنان' })
+    return
+  }
+  /** حفظان لنفس المريض لا يتداخلان: الثاني يرى ما حفظه الأول (لا تكرار إجراءات أو بنود تحصيل) */
+  await withKeyedLock(`patient-chart:${req.params.patientId}`, () => saveDentalChart(req, res))
+})
+
+async function saveDentalChart(req, res) {
   try {
-    if (!DENTAL_CHART_WRITE.includes(req.user.role)) {
-      res.status(403).json({ error: 'لا صلاحية لتعديل مخطط الأسنان' })
-      return
-    }
     const patient = await Patient.findById(req.params.patientId)
     if (!patient) {
       res.status(404).json({ error: 'المريض غير موجود' })
@@ -1569,7 +1660,7 @@ dentalRouter.put('/chart/:patientId', requireActiveDay, async (req, res) => {
     console.error(e)
     res.status(500).json({ error: e?.message ? String(e.message).slice(0, 200) : 'خطأ في الخادم' })
   }
-})
+}
 
 /* ───────── جلسات الإجراءات العامة ومستهلكاتها ───────── */
 
@@ -1598,8 +1689,8 @@ async function loadGeneralTreatmentForWrite(req, res) {
   return { patient, tr }
 }
 
-function sessionAuditSnapshot(tr, sessionId) {
-  const view = buildGeneralTreatmentSessionsView(tr)
+function sessionAuditSnapshot(tr, sessionId, sharePercent = 0) {
+  const view = buildGeneralTreatmentSessionsView(tr, { sharePercent })
   const s = view.sessions.find((x) => x.id === String(sessionId))
   return s
     ? {
@@ -1615,11 +1706,18 @@ function sessionAuditSnapshot(tr, sessionId) {
 }
 
 async function respondGeneralSessionWrite(req, res, run) {
+  await withKeyedLock(`patient-chart:${req.params.patientId}`, () => runGeneralSessionWrite(req, res, run))
+}
+
+async function runGeneralSessionWrite(req, res, run) {
   try {
     const loaded = await loadGeneralTreatmentForWrite(req, res)
     if (!loaded) return
     const { patient, tr } = loaded
-    const result = run({ patient, tr })
+    /** نسبة طبيب الإجراء من إعدادات الحصص (لا ثلث) — تُستخدم في العرض ولقطات التدقيق */
+    const ctx = await loadDoctorShareContext()
+    const sharePercent = generalTreatmentSharePercent(tr, ctx)
+    const result = run({ patient, tr, sharePercent })
     patient.markModified('dentalChart')
     await patient.save()
     await writeAudit({
@@ -1632,7 +1730,7 @@ async function respondGeneralSessionWrite(req, res, run) {
     res.json({
       ok: true,
       treatmentId: String(tr._id),
-      sessionsView: buildGeneralTreatmentSessionsView(tr),
+      sessionsView: buildGeneralTreatmentSessionsView(tr, { sharePercent }),
       chart: await chartToDtoEnriched(patient.dentalChart),
     })
   } catch (e) {
@@ -1654,11 +1752,14 @@ dentalRouter.get('/chart/:patientId/general-report', async (req, res) => {
       res.status(404).json({ error: 'المريض غير موجود' })
       return
     }
+    const ctx = await loadDoctorShareContext()
     res.json({
       patientId: String(patient._id),
       patientName: patient.name || '',
       fileNumber: patient.fileNumber || '',
-      ...buildGeneralProceduresReport(patient.dentalChart),
+      ...buildGeneralProceduresReport(patient.dentalChart, {
+        sharePercentFor: (tr) => generalTreatmentSharePercent(tr, ctx),
+      }),
     })
   } catch (e) {
     console.error(e)
@@ -1687,11 +1788,11 @@ dentalRouter.post(
   '/chart/:patientId/general/:treatmentId/sessions/:sessionId/close',
   requireActiveDay,
   async (req, res) => {
-    await respondGeneralSessionWrite(req, res, ({ tr }) => {
+    await respondGeneralSessionWrite(req, res, ({ tr, sharePercent }) => {
       closeSession(tr, req.params.sessionId, { actor: req.user })
       return {
         auditAction: 'إغلاق جلسة إجراء عام',
-        auditDetails: { session: sessionAuditSnapshot(tr, req.params.sessionId) },
+        auditDetails: { session: sessionAuditSnapshot(tr, req.params.sessionId, sharePercent) },
       }
     })
   },
@@ -1702,16 +1803,17 @@ dentalRouter.post(
   '/chart/:patientId/general/:treatmentId/sessions/:sessionId/consumables',
   requireActiveDay,
   async (req, res) => {
-    await respondGeneralSessionWrite(req, res, ({ tr }) => {
-      const before = sessionAuditSnapshot(tr, req.params.sessionId)
+    await respondGeneralSessionWrite(req, res, ({ tr, sharePercent }) => {
+      const before = sessionAuditSnapshot(tr, req.params.sessionId, sharePercent)
       const row = addConsumable(tr, req.params.sessionId, req.body || {}, {
         actor: req.user,
         businessDate: req.businessDate || todayBusinessDate(),
         canCorrectClosed: req.user.role === 'super_admin',
         reason: req.body?.reason,
+        sharePercent,
         fallbackRate: Math.max(0, Number(req.businessDay?.usdSypRate) || 0),
       })
-      const after = sessionAuditSnapshot(tr, req.params.sessionId)
+      const after = sessionAuditSnapshot(tr, req.params.sessionId, sharePercent)
       return {
         auditAction: row.addedAfterClose
           ? 'تصحيح مستهلكات جلسة مغلقة — إضافة'
@@ -1739,15 +1841,16 @@ dentalRouter.post(
   '/chart/:patientId/general/:treatmentId/sessions/:sessionId/consumables/:consumableId/remove',
   requireActiveDay,
   async (req, res) => {
-    await respondGeneralSessionWrite(req, res, ({ tr }) => {
-      const before = sessionAuditSnapshot(tr, req.params.sessionId)
+    await respondGeneralSessionWrite(req, res, ({ tr, sharePercent }) => {
+      const before = sessionAuditSnapshot(tr, req.params.sessionId, sharePercent)
       const row = removeConsumable(tr, req.params.sessionId, req.params.consumableId, {
         actor: req.user,
         businessDate: req.businessDate || todayBusinessDate(),
         canCorrectClosed: req.user.role === 'super_admin',
         reason: req.body?.reason,
+        sharePercent,
       })
-      const after = sessionAuditSnapshot(tr, req.params.sessionId)
+      const after = sessionAuditSnapshot(tr, req.params.sessionId, sharePercent)
       return {
         auditAction: row.removedAfterClose
           ? 'تصحيح مستهلكات جلسة مغلقة — حذف'

@@ -7,10 +7,9 @@ import { BillingItem } from '../models/BillingItem.js'
 import { ClinicalSession } from '../models/ClinicalSession.js'
 import { User } from '../models/User.js'
 import { Patient } from '../models/Patient.js'
-import {
-  GENERAL_PROCEDURE_DOCTOR_SHARE_DENOMINATOR,
-  isCashSessionRule,
-} from './generalProcedureSessions.js'
+import { isCashSessionRule } from './generalProcedureSessions.js'
+import { ORTHO_TRI_SPLIT_PARTS, isOrthoSessionRule } from './orthoSessions.js'
+import { parseOrthoInstallmentId } from './dentalChartBilling.js'
 import { runCalculationProfile } from './calculationEngine.js'
 import { buildParamBagForCalculation, resolveNumber, resolveString } from './parameterService.js'
 import { round2 } from '../utils/money.js'
@@ -279,16 +278,30 @@ export async function postBillingPayment(paymentId, postedBy) {
   const material = round2(Number(cs.materialCostSypTotal) || 0)
 
   let sharePct = await resolveDoctorSharePercent(providerId, department)
-  /** إجراء عام أسنان بقاعدة الجلسات: نسبة الطبيب ثلث بالضبط (لا نسبة الحساب) */
+  /**
+   * إجراء عام أسنان بقاعدة الجلسات: نسبة الطبيب من حسابه (لا ثلث — الإجراء العام لا يُقسّم على ثلاثة).
+   * جلسة تقويم بقاعدة الجلسات: التقسيم الثلاثي (ثلث للطبيب) على ما حُصّل.
+   */
   let generalCashRule = false
+  let orthoSessionRule = false
   if (department === 'dental' && cs.dentalTreatmentId && !(Number(cs.dentalToothFdi) >= 11)) {
-    const pat = await Patient.findById(bi.patientId).select('dentalChart.generalTreatments').lean()
-    const tr = (pat?.dentalChart?.generalTreatments || []).find(
-      (x) => String(x._id) === String(cs.dentalTreatmentId),
-    )
-    if (tr && isCashSessionRule(tr)) {
-      generalCashRule = true
-      sharePct = 100 / GENERAL_PROCEDURE_DOCTOR_SHARE_DENOMINATOR
+    const orthoInstId = parseOrthoInstallmentId(cs.dentalTreatmentId)
+    const pat = await Patient.findById(bi.patientId)
+      .select(orthoInstId ? 'dentalChart.orthodonticCases' : 'dentalChart.generalTreatments')
+      .lean()
+    if (orthoInstId) {
+      const oc = (pat?.dentalChart?.orthodonticCases || []).find((c) =>
+        (c.installments || []).some((i) => String(i._id) === orthoInstId),
+      )
+      if (oc && isOrthoSessionRule(oc) && String(oc.providerKey || '') !== 'elias') {
+        orthoSessionRule = true
+        sharePct = 100 / ORTHO_TRI_SPLIT_PARTS
+      }
+    } else {
+      const tr = (pat?.dentalChart?.generalTreatments || []).find(
+        (x) => String(x._id) === String(cs.dentalTreatmentId),
+      )
+      if (tr && isCashSessionRule(tr)) generalCashRule = true
     }
   }
 
@@ -331,7 +344,13 @@ export async function postBillingPayment(paymentId, postedBy) {
     ...(generalCashRule
       ? {
           generalProcedureCommissionRule: 'cash_sessions_v1',
-          note: 'حصة مرجعية بنسبة الثلث على المحصّل؛ مستهلكات الجلسة تُطرح في تقارير عيادات الأسنان',
+          note: 'حصة مرجعية بنسبة الطبيب على المحصّل؛ مستهلكات الجلسة تُطرح في تقارير عيادات الأسنان',
+        }
+      : {}),
+    ...(orthoSessionRule
+      ? {
+          orthoCommissionRule: 'ortho_sessions_v1',
+          note: 'حصة مرجعية بالتقسيم الثلاثي على المحصّل؛ مستلزمات الجلسة تُطرح في تقارير عيادات الأسنان',
         }
       : {}),
   }

@@ -2,6 +2,8 @@ import { Router } from 'express'
 import { authMiddleware, requireRoles } from '../middleware/auth.js'
 import { SkinProcedureOption } from '../models/SkinProcedureOption.js'
 import { writeAudit } from '../utils/audit.js'
+import { todayBusinessDate } from '../utils/date.js'
+import { buildPatientSkinHistory, buildSkinDashboard, resolveSkinPeriod } from '../services/skinAnalytics.js'
 
 export const skinRouter = Router()
 
@@ -125,5 +127,43 @@ skinRouter.patch('/procedure-options/:id', requireRoles('super_admin'), async (r
     }
     console.error(e)
     res.status(500).json({ error: 'خطأ في الخادم' })
+  }
+})
+
+/* ───────── تقارير وإحصائيات قسم البشرة ───────── */
+
+function sendSkinError(res, e) {
+  const status = Number(e?.status) || 500
+  if (status >= 500) console.error(e)
+  res.status(status).json({ error: status < 500 && e?.message ? e.message : 'خطأ في الخادم' })
+}
+
+/**
+ * لوحة قسم البشرة: ?period=today|last7|last30|this_month|last_month|custom&from=&to=
+ * قيمة الخدمات، المحصّل، المتبقي (منفصلة)، عدد الجلسات والمرضى، الخدمات الأكثر استخداماً، وجدول المرضى.
+ */
+skinRouter.get('/analytics', requireRoles('super_admin'), async (req, res) => {
+  try {
+    const range = resolveSkinPeriod({
+      period: req.query.period,
+      from: req.query.from,
+      to: req.query.to,
+      today: todayBusinessDate(),
+    })
+    const data = await buildSkinDashboard(range)
+    res.json({ period: range.period, ...data })
+  } catch (e) {
+    sendSkinError(res, e)
+  }
+})
+
+/** جلسات البشرة لمريض: كل جلسة بتاريخها وخدمتها وقيمتها ومدفوعها ومتبقيها + سجل الدفعات */
+skinRouter.get('/patients/:patientId/history', requireRoles('super_admin', 'reception'), async (req, res) => {
+  try {
+    const from = String(req.query.from || '').slice(0, 10)
+    const to = String(req.query.to || '').slice(0, 10)
+    res.json(await buildPatientSkinHistory(req.params.patientId, { from, to }))
+  } catch (e) {
+    sendSkinError(res, e)
   }
 })

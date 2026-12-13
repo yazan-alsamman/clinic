@@ -30,6 +30,7 @@ import { provisionPortalCredentials, randomPasswordPlain } from '../utils/patien
 import { buildAdminOpenFinancialLines, buildLedgerEntriesFromBilling } from '../services/openFinancialBalanceLines.js'
 import { buildDepartmentAllocationsForSettlement } from '../services/patientDebtSettlementAllocation.js'
 import { applyDentalDebtAllocationsToChart } from '../services/dentalChartBilling.js'
+import { accountBrief, loadPatientAccounts } from '../services/patientFinancialSummary.js'
 import { PatientDebtSettlement } from '../models/PatientDebtSettlement.js'
 import { resolvePaymentChannelFromBody } from '../services/paymentChannelSettings.js'
 import {
@@ -458,6 +459,33 @@ function sendAreaDeductionError(res, e) {
 
 export const patientsRouter = Router()
 
+/** جلسات باكج فُحصت ولا تحتاج إصلاحاً (مفتاح: جلسة الباكج:زيارة الليزر → وقت انتهاء الصلاحية) */
+const packageHealNegativeMemo = new Map()
+
+/** من يرى الحساب المالي للمريض (نفس صلاحية الدفتر المالي) */
+const FINANCIAL_SUMMARY_ROLES = ['super_admin', 'reception']
+
+/**
+ * حقول قائمة المرضى — بدون مخطط الأسنان والأرشيف الورقي (كانا يُحمّلان كاملين لكل نتيجة بحث). الباكجات تبقى: صفحة الحجز تستخدمها.
+ */
+const PATIENT_LIST_SELECT = '-dentalChart -paperLaserEntries'
+
+async function listAccountsFor(role, list) {
+  if (!FINANCIAL_SUMMARY_ROLES.includes(role) || !list?.length) return null
+  try {
+    return await loadPatientAccounts(list.map((p) => p._id))
+  } catch (e) {
+    console.error('loadPatientAccounts:', e)
+    return null
+  }
+}
+
+function withAccountBrief(dto, accounts) {
+  if (!accounts) return dto
+  const acc = accounts.get(String(dto.id || dto._id || ''))
+  return acc ? { ...dto, account: accountBrief(acc) } : dto
+}
+
 patientsRouter.use(authMiddleware, loadBusinessDay)
 
 patientsRouter.get('/', async (req, res) => {
@@ -476,8 +504,9 @@ patientsRouter.get('/', async (req, res) => {
     const wantPagination =
       req.query.page != null || req.query.pageSize != null || q.length > 0
     if (!wantPagination) {
-      const list = await Patient.find(query).sort({ updatedAt: -1 }).limit(200)
-      res.json({ patients: list.map((p) => patientToDto(p, dtoOptsForRole(req.user.role))) })
+      const list = await Patient.find(query).sort({ updatedAt: -1 }).limit(200).select(PATIENT_LIST_SELECT).lean()
+      const accounts = await listAccountsFor(req.user.role, list)
+      res.json({ patients: list.map((p) => withAccountBrief(patientToDto(p, dtoOptsForRole(req.user.role)), accounts)) })
       return
     }
     const page = Math.max(1, parseInt(String(req.query.page), 10) || 1)
@@ -485,11 +514,12 @@ patientsRouter.get('/', async (req, res) => {
     const skip = (page - 1) * pageSize
     const [total, list] = await Promise.all([
       Patient.countDocuments(query),
-      Patient.find(query).sort({ updatedAt: -1 }).skip(skip).limit(pageSize).lean(),
+      Patient.find(query).sort({ updatedAt: -1 }).skip(skip).limit(pageSize).select(PATIENT_LIST_SELECT).lean(),
     ])
     const totalPages = total === 0 ? 0 : Math.ceil(total / pageSize)
+    const accounts = await listAccountsFor(req.user.role, list)
     res.json({
-      patients: list.map((p) => patientToDto(p, dtoOptsForRole(req.user.role))),
+      patients: list.map((p) => withAccountBrief(patientToDto(p, dtoOptsForRole(req.user.role)), accounts)),
       total,
       page,
       pageSize,
@@ -544,6 +574,33 @@ patientsRouter.get('/financial-balances', async (req, res) => {
       debtLines,
       creditLines,
     })
+  } catch (e) {
+    console.error(e)
+    res.status(500).json({ error: 'خطأ في الخادم' })
+  }
+})
+
+/**
+ * الحساب المالي الكامل للمريض: إجمالي الحساب، المدفوع، المتبقي، تفصيل البنود وسجل الدفعات.
+ * نفس الخدمة التي تغذي ملخص قائمة المرضى — الأرقام متطابقة دائماً.
+ */
+patientsRouter.get('/:id/financial-summary', async (req, res) => {
+  try {
+    if (!FINANCIAL_SUMMARY_ROLES.includes(req.user.role)) {
+      res.status(403).json({ error: 'لا صلاحية' })
+      return
+    }
+    if (!mongoose.Types.ObjectId.isValid(String(req.params.id))) {
+      res.status(400).json({ error: 'معرّف غير صالح' })
+      return
+    }
+    const accounts = await loadPatientAccounts([req.params.id], { withDetails: true })
+    const acc = accounts.get(String(req.params.id))
+    if (!acc) {
+      res.status(404).json({ error: 'المريض غير موجود' })
+      return
+    }
+    res.json({ account: acc })
   } catch (e) {
     console.error(e)
     res.status(500).json({ error: 'خطأ في الخادم' })
@@ -2326,21 +2383,34 @@ patientsRouter.get('/:id', async (req, res) => {
       return
     }
     const pkgs = Array.isArray(p.sessionPackages) ? p.sessionPackages : []
-    let healed = false
+    /**
+     * إصلاح قديم لجلسات باكج مربوطة بزيارة إضافات فقط. كان يُنفّذ ~3 استعلامات متتابعة لكل جلسة باكج
+     * مربوطة عند كل فتح لملف المريض (سبب بطء فتح الملف). الآن: بالتوازي، ونتيجة «لا يلزم إصلاح» تُحفظ 10 دقائق.
+     */
+    const checks = []
     for (const pkg of pkgs) {
       if (String(pkg?.department || '') !== 'laser') continue
       for (const sess of pkg.sessions || []) {
         if (!sess?.linkedLaserSessionId) continue
-        const ok = await demoteAddonOnlyLinkedPackageSession({
-          patientId: p._id,
-          packageId: pkg._id,
-          packageSessionId: sess._id,
-          laserSessionId: sess.linkedLaserSessionId,
-          billingItemId: sess.linkedBillingItemId,
-        })
-        if (ok) healed = true
+        const memoKey = `${String(sess._id)}:${String(sess.linkedLaserSessionId)}`
+        const until = packageHealNegativeMemo.get(memoKey) || 0
+        if (until > Date.now()) continue
+        checks.push(
+          demoteAddonOnlyLinkedPackageSession({
+            patientId: p._id,
+            packageId: pkg._id,
+            packageSessionId: sess._id,
+            laserSessionId: sess.linkedLaserSessionId,
+            billingItemId: sess.linkedBillingItemId,
+          }).then((ok) => {
+            if (!ok) packageHealNegativeMemo.set(memoKey, Date.now() + 10 * 60_000)
+            return ok
+          }),
+        )
       }
     }
+    if (packageHealNegativeMemo.size > 20_000) packageHealNegativeMemo.clear()
+    const healed = (await Promise.all(checks)).some(Boolean)
     if (healed) {
       p = await Patient.findById(req.params.id)
       if (!p) {

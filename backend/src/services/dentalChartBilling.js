@@ -9,6 +9,7 @@ import {
 } from './dentalDoctorConstants.js'
 import { todayBusinessDate } from '../utils/date.js'
 import { round6 } from '../utils/money.js'
+import { withKeyedLock } from '../utils/keyedMutex.js'
 import { isCashSessionRule, sessionForIncomingPayment } from './generalProcedureSessions.js'
 
 /**
@@ -505,6 +506,11 @@ export async function syncDentalChartBilling(patient, { actorUserId, businessDat
  */
 export async function applyDentalBillingPaymentToChart(bi, payment) {
   if (!bi?._id || bi.department !== 'dental') return false
+  /** نفس قفل حفظ المخطط: لا يضيع تحصيل بسبب حفظ مخطط متزامن يكتب فوقه */
+  return withKeyedLock(`patient-chart:${bi.patientId}`, () => applyDentalBillingPaymentToChartLocked(bi, payment))
+}
+
+async function applyDentalBillingPaymentToChartLocked(bi, payment) {
   const cs = bi.clinicalSessionId
     ? await ClinicalSession.findById(bi.clinicalSessionId).lean()
     : null
@@ -724,6 +730,12 @@ function appendDentalChartDebtPayment(tr, amountSyp, meta) {
  * بعد تسديد ذمة: أضف المبلغ إلى إجراءات المخطط المرتبطة حتى يظهر المتبقي صفراً إن اكتمل التسديد.
  */
 export async function applyDentalDebtAllocationsToChart(patientId, allocations, meta = {}) {
+  return withKeyedLock(`patient-chart:${patientId}`, () =>
+    applyDentalDebtAllocationsToChartLocked(patientId, allocations, meta),
+  )
+}
+
+async function applyDentalDebtAllocationsToChartLocked(patientId, allocations, meta = {}) {
   const dentalAllocs = (allocations || []).filter(
     (a) => String(a?.department || '') === 'dental' && roundMoney(a.amountSyp) > 0,
   )
@@ -767,7 +779,7 @@ export async function applyDentalDebtAllocationsToChart(patientId, allocations, 
     await patient.save()
     try {
       const { syncCollectedDentalLabPayments } = await import('./dentalLabCollectionSettlement.js')
-      await syncCollectedDentalLabPayments()
+      await syncCollectedDentalLabPayments({ patientId: patient._id })
     } catch (labSettleErr) {
       console.error('syncCollectedDentalLabPayments:', labSettleErr)
     }

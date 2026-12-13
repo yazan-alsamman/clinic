@@ -16,26 +16,41 @@ import {
   loadDentalSettlementPaidMaps,
   settlementPaidForDentalTreatment,
 } from './dentalChartBilling.js'
-import {
-  GENERAL_PROCEDURE_DOCTOR_SHARE_DENOMINATOR,
-  generalTreatmentCommissionEntries,
-  isCashSessionRule,
-} from './generalProcedureSessions.js'
+import { generalTreatmentCommissionEntries, isCashSessionRule } from './generalProcedureSessions.js'
+import { isOrthoSessionRule, orthoCaseCommissionEntries, orthoDoctorRatio } from './orthoSessions.js'
 
 /**
- * نسبة عمولة الإجراءات العامة (قاعدة الجلسات): ثلث بالضبط لكل طبيب بنسبة.
- * د. الياس يبقى على نسبته الخاصة (افتراضياً 0) — لا تُفرض عليه نسبة الثلث.
+ * نسبة عمولة الإجراءات العامة (قاعدة الجلسات) = نسبة الطبيب نفسه من إعدادات الحصص.
+ * الإجراء العام لا يُقسّم على ثلاثة إطلاقاً (حتى لمريض لديه تقويم) — التقسيم الثلاثي لجلسات التقويم فقط.
  */
-export function generalCashShareRatio({ isElias, eliasPercent = 0 } = {}) {
-  if (isElias) return Math.max(0, Math.min(100, Number(eliasPercent) || 0)) / 100
-  return 1 / GENERAL_PROCEDURE_DOCTOR_SHARE_DENOMINATOR
+export function generalCashShareRatio({ sharePercent = 0 } = {}) {
+  return Math.max(0, Math.min(100, Number(sharePercent) || 0)) / 100
 }
 
-/** حصة = (أساس القاعدة القديمة × النسبة) + (صافي الجلسات المحصّل × نسبة الثلث) — كل جزء يُقرّب مرة واحدة */
-export function combinedShareSyp({ accrualBaseSyp = 0, sharePercent = 0, cashBaseSyp = 0, cashRatio = 0 }) {
+/** نسبة طبيب إجراء عام من إعدادات الحصص (د. الياس على نسبته الخاصة) */
+export function generalTreatmentSharePercent(tr, ctx) {
+  const uid = tr?.providerUserId ? String(tr.providerUserId) : ''
+  const name = String(tr?.doctorName || '').trim()
+  const isElias = isEliasProviderRef({ providerUserId: uid || tr?.providerUserId, providerKey: tr?.providerKey, doctorName: name })
+  return dentalSharePercentFor({ isElias, userId: uid, name }, ctx)
+}
+
+/**
+ * حصة الطبيب = (أساس القاعدة القديمة × نسبته) + (صافي الإجراءات العامة المحصّل × نسبته)
+ *            + (صافي جلسات التقويم × نسبة التقسيم الثلاثي) — كل جزء يُقرّب مرة واحدة.
+ */
+export function combinedShareSyp({
+  accrualBaseSyp = 0,
+  sharePercent = 0,
+  cashBaseSyp = 0,
+  cashRatio = 0,
+  orthoBaseSyp = 0,
+  orthoRatio = 0,
+}) {
   const accrual = Math.round(((Number(accrualBaseSyp) || 0) * (Number(sharePercent) || 0)) / 100)
   const cash = Math.round((Number(cashBaseSyp) || 0) * (Number(cashRatio) || 0))
-  const v = accrual + cash
+  const ortho = Math.round((Number(orthoBaseSyp) || 0) * (Number(orthoRatio) || 0))
+  const v = accrual + cash + ortho
   return Object.is(v, -0) ? 0 : v
 }
 
@@ -190,11 +205,14 @@ function emptyDoctorBucket({ isElias, uid, name }) {
     labsSyp: 0,
     shareSyp: 0,
     noShare: isElias,
-    /** إجراءات عامة بقاعدة الجلسات (المحصّل − المستهلكات) ÷ 3 */
+    /** إجراءات عامة بقاعدة الجلسات (المحصّل − المستهلكات) × نسبة الطبيب */
     cashRuleProceduresSyp: 0,
     cashRuleLabsSyp: 0,
     cashRuleCollectedSyp: 0,
     cashRuleConsumablesSyp: 0,
+    /** جلسات التقويم (قاعدة الجلسات): المحصّل ومستلزمات الجلسات — تقسيم ثلاثي */
+    orthoRuleCollectedSyp: 0,
+    orthoRuleSuppliesSyp: 0,
   }
 }
 
@@ -243,7 +261,7 @@ export async function summarizeDentalChartFinance({ from, to }) {
   const cashNamed = Object.fromEntries(
     ['elias', 'ayham', 'iyad', 'omar', 'other'].map((k) => [
       k,
-      { proceduresSyp: 0, labsSyp: 0, collectedSyp: 0, consumablesSyp: 0 },
+      { proceduresSyp: 0, labsSyp: 0, collectedSyp: 0, consumablesSyp: 0, orthoCollectedSyp: 0, orthoSuppliesSyp: 0 },
     ]),
   )
   function namedGroup(isElias, matchName) {
@@ -500,6 +518,28 @@ export async function summarizeDentalChartFinance({ from, to }) {
       const uid = meta.userId || ''
       const name = meta.isElias ? DENTAL_ELIAS_DISPLAY_NAME : meta.name === '—' ? '' : meta.name
       const matchName = name || userById.get(uid) || ''
+      if (isOrthoSessionRule(orthoCase)) {
+        /**
+         * جلسات التقويم: الإيراد = المحصّل فعلياً بتاريخ تحصيله (لا إجمالي الخطة)،
+         * ومستلزمات كل جلسة تُطرح بتاريخ جلستها، والصافي بالتقسيم الثلاثي.
+         */
+        const group = namedGroup(meta.isElias, matchName)
+        for (const e of orthoCaseCommissionEntries(orthoCase)) {
+          if (!inRange(e.date, from, to)) continue
+          if (e.kind === 'payment') {
+            totalRevenueSyp += e.amountSyp
+            addDoctorProcedure({ isElias: meta.isElias, uid, name, matchName, cost: e.amountSyp })
+            ensureDoctorBucket(byDoctor, { isElias: meta.isElias, uid, name }).orthoRuleCollectedSyp += e.amountSyp
+            cashNamed[group].orthoCollectedSyp += e.amountSyp
+          } else {
+            const amt = -e.amountSyp
+            addDoctorLab({ isElias: meta.isElias, uid, name, matchName, amt })
+            ensureDoctorBucket(byDoctor, { isElias: meta.isElias, uid, name }).orthoRuleSuppliesSyp += amt
+            cashNamed[group].orthoSuppliesSyp += amt
+          }
+        }
+        continue
+      }
       const planCost = orthoCasePlanCostSyp(orthoCase)
       if (planCost > 0) {
         const bd = orthoCasePlanBusinessDate(orthoCase)
@@ -538,28 +578,36 @@ export async function summarizeDentalChartFinance({ from, to }) {
       )
       const proceduresSyp = roundMoney(r.proceduresSyp)
       const labsSyp = roundMoney(r.labsSyp || 0)
+      const orthoCollected = roundMoney(r.orthoRuleCollectedSyp)
+      const orthoSupplies = roundMoney(r.orthoRuleSuppliesSyp)
       /** قد يكون سالباً: تكاليف الفترة (مخابر/مستلزمات) أكبر من إجراءاتها تُخصم من حساب الطبيب ولا تضيع */
       const accrualBaseSyp =
-        proceduresSyp - roundMoney(r.cashRuleProceduresSyp) - (labsSyp - roundMoney(r.cashRuleLabsSyp))
+        proceduresSyp -
+        roundMoney(r.cashRuleProceduresSyp) -
+        orthoCollected -
+        (labsSyp - roundMoney(r.cashRuleLabsSyp) - orthoSupplies)
       const cashBaseSyp =
         roundMoney(r.cashRuleCollectedSyp) - roundMoney(r.cashRuleConsumablesSyp) - roundMoney(r.cashRuleLabsSyp)
-      const cashRatio = generalCashShareRatio({ isElias, eliasPercent: eliasPct })
-      const shareSyp = combinedShareSyp({ accrualBaseSyp, sharePercent, cashBaseSyp, cashRatio })
-      const hasCashRule =
-        roundMoney(r.cashRuleCollectedSyp) !== 0 ||
-        roundMoney(r.cashRuleConsumablesSyp) !== 0 ||
-        roundMoney(r.cashRuleLabsSyp) !== 0
-      const noShare = sharePercent <= 0 && !(hasCashRule && cashRatio > 0)
+      const cashRatio = generalCashShareRatio({ sharePercent })
+      const orthoBaseSyp = orthoCollected - orthoSupplies
+      const orthoRatio = orthoDoctorRatio({ isElias, eliasPercent: eliasPct })
+      const shareSyp = combinedShareSyp({ accrualBaseSyp, sharePercent, cashBaseSyp, cashRatio, orthoBaseSyp, orthoRatio })
+      const hasOrthoRule = orthoCollected !== 0 || orthoSupplies !== 0
+      const noShare = sharePercent <= 0 && !(hasOrthoRule && orthoRatio > 0)
       return {
         ...r,
         proceduresSyp,
         labsSyp,
-        shareBaseSyp: accrualBaseSyp + cashBaseSyp,
+        shareBaseSyp: accrualBaseSyp + cashBaseSyp + orthoBaseSyp,
         accrualShareBaseSyp: accrualBaseSyp,
         generalCashBaseSyp: cashBaseSyp,
         generalCashSharePercent: Math.round(cashRatio * 1e6) / 1e4,
         cashRuleCollectedSyp: roundMoney(r.cashRuleCollectedSyp),
         cashRuleConsumablesSyp: roundMoney(r.cashRuleConsumablesSyp),
+        orthoRuleCollectedSyp: orthoCollected,
+        orthoRuleSuppliesSyp: orthoSupplies,
+        orthoSessionBaseSyp: orthoBaseSyp,
+        orthoSharePercent: Math.round(orthoRatio * 1e6) / 1e4,
         sharePercent,
         shareSyp,
         noShare,
@@ -572,49 +620,61 @@ export async function summarizeDentalChartFinance({ from, to }) {
   const omarSharePercent = namedDentalPercent(providerNameMatchesOmar, ctx)
   const eliasSharePercent = dentalSharePercentFor({ isElias: true }, ctx)
 
-  /** أساس القاعدة القديمة يستثني الإجراءات العامة بقاعدة الجلسات (لها أساسها المحصّل) */
+  /** أساس القاعدة القديمة يستثني الإجراءات العامة بقاعدة الجلسات وجلسات التقويم (لكل منها أساسه المحصّل) */
   const accrualBase = (proc, labs, g) =>
-    proc - roundMoney(cashNamed[g].proceduresSyp) - (labs - roundMoney(cashNamed[g].labsSyp))
+    proc -
+    roundMoney(cashNamed[g].proceduresSyp) -
+    roundMoney(cashNamed[g].orthoCollectedSyp) -
+    (labs - roundMoney(cashNamed[g].labsSyp) - roundMoney(cashNamed[g].orthoSuppliesSyp))
   const cashBase = (g) =>
     roundMoney(cashNamed[g].collectedSyp) -
     roundMoney(cashNamed[g].consumablesSyp) -
     roundMoney(cashNamed[g].labsSyp)
-  const thirdRatio = generalCashShareRatio({ isElias: false })
-  const eliasCashRatio = generalCashShareRatio({ isElias: true, eliasPercent: eliasSharePercent })
+  const orthoBase = (g) => roundMoney(cashNamed[g].orthoCollectedSyp) - roundMoney(cashNamed[g].orthoSuppliesSyp)
+  const thirdRatio = orthoDoctorRatio({ isElias: false })
+  const eliasOrthoRatio = orthoDoctorRatio({ isElias: true, eliasPercent: eliasSharePercent })
 
   const ayhamAccrualBaseSyp = accrualBase(ayhamProceduresSyp, ayhamLabsSyp, 'ayham')
   const iyadAccrualBaseSyp = accrualBase(iyadProceduresSyp, iyadLabsSyp, 'iyad')
   const omarAccrualBaseSyp = accrualBase(omarProceduresSyp, omarLabsSyp, 'omar')
   const eliasAccrualBaseSyp = accrualBase(eliasProceduresSyp, eliasLabWorksSyp, 'elias')
 
-  const ayhamShareBaseSyp = ayhamAccrualBaseSyp + cashBase('ayham')
-  const iyadShareBaseSyp = iyadAccrualBaseSyp + cashBase('iyad')
-  const omarShareBaseSyp = omarAccrualBaseSyp + cashBase('omar')
-  const eliasShareBaseSyp = eliasAccrualBaseSyp + cashBase('elias')
+  const ayhamShareBaseSyp = ayhamAccrualBaseSyp + cashBase('ayham') + orthoBase('ayham')
+  const iyadShareBaseSyp = iyadAccrualBaseSyp + cashBase('iyad') + orthoBase('iyad')
+  const omarShareBaseSyp = omarAccrualBaseSyp + cashBase('omar') + orthoBase('omar')
+  const eliasShareBaseSyp = eliasAccrualBaseSyp + cashBase('elias') + orthoBase('elias')
 
   const ayhamShareSyp = combinedShareSyp({
     accrualBaseSyp: ayhamAccrualBaseSyp,
     sharePercent: ayhamSharePercent,
     cashBaseSyp: cashBase('ayham'),
-    cashRatio: thirdRatio,
+    cashRatio: generalCashShareRatio({ sharePercent: ayhamSharePercent }),
+    orthoBaseSyp: orthoBase('ayham'),
+    orthoRatio: thirdRatio,
   })
   const iyadShareSyp = combinedShareSyp({
     accrualBaseSyp: iyadAccrualBaseSyp,
     sharePercent: iyadSharePercent,
     cashBaseSyp: cashBase('iyad'),
-    cashRatio: thirdRatio,
+    cashRatio: generalCashShareRatio({ sharePercent: iyadSharePercent }),
+    orthoBaseSyp: orthoBase('iyad'),
+    orthoRatio: thirdRatio,
   })
   const omarShareSyp = combinedShareSyp({
     accrualBaseSyp: omarAccrualBaseSyp,
     sharePercent: omarSharePercent,
     cashBaseSyp: cashBase('omar'),
-    cashRatio: thirdRatio,
+    cashRatio: generalCashShareRatio({ sharePercent: omarSharePercent }),
+    orthoBaseSyp: orthoBase('omar'),
+    orthoRatio: thirdRatio,
   })
   const eliasShareSyp = combinedShareSyp({
     accrualBaseSyp: eliasAccrualBaseSyp,
     sharePercent: eliasSharePercent,
     cashBaseSyp: cashBase('elias'),
-    cashRatio: eliasCashRatio,
+    cashRatio: generalCashShareRatio({ sharePercent: eliasSharePercent }),
+    orthoBaseSyp: orthoBase('elias'),
+    orthoRatio: eliasOrthoRatio,
   })
   const doctorSharesTotalSyp = roundMoney(doctorRows.reduce((s, r) => s + r.shareSyp, 0))
   const otherShareSyp = roundMoney(
@@ -644,7 +704,8 @@ export async function summarizeDentalChartFinance({ from, to }) {
     labWorksTotalSyp,
     /** مستهلكات جلسات الإجراءات العامة ضمن النطاق (تكلفة على القسم، تُطرح قبل عمولة الطبيب) */
     generalConsumablesTotalSyp,
-    generalCashSharePercent: Math.round(thirdRatio * 1e6) / 1e4,
+    /** نسبة التقسيم الثلاثي لجلسات التقويم (الإجراءات العامة على نسبة كل طبيب) */
+    orthoSessionSharePercent: Math.round(thirdRatio * 1e6) / 1e4,
     eliasProceduresSyp,
     eliasLabWorksSyp,
     eliasShareBaseSyp: roundMoney(eliasShareBaseSyp),
@@ -788,6 +849,8 @@ export async function listDentalClinicSessions({ from, to, clinicKey = '' }) {
         cashRuleLabsSyp: 0,
         cashRuleCollectedSyp: 0,
         cashRuleConsumablesSyp: 0,
+        orthoRuleCollectedSyp: 0,
+        orthoRuleSuppliesSyp: 0,
       })
     }
     return clinicsMap.get(meta.key)
@@ -1175,6 +1238,71 @@ export async function listDentalClinicSessions({ from, to, clinicKey = '' }) {
 
     for (const orthoCase of p.dentalChart?.orthodonticCases || []) {
       const meta = resolveDoctorMeta(orthoCase, userById)
+      if (isOrthoSessionRule(orthoCase)) {
+        if (filterKey && meta.key !== filterKey && meta.userId !== filterKey) continue
+        /** جلسات التقويم: تحصيل كل جلسة ومستلزماتها بتاريخها — التقسيم الثلاثي على الصافي */
+        const title = String(orthoCase.title || 'تقويم').trim() || 'تقويم'
+        const instById = new Map((orthoCase.installments || []).map((x) => [String(x._id), x]))
+        for (const e of orthoCaseCommissionEntries(orthoCase)) {
+          if (!inRange(e.date, from, to)) continue
+          const clinic = ensureClinic(meta)
+          const inst = e.installmentId ? instById.get(String(e.installmentId)) : null
+          const sessionDate = inst ? String(inst.businessDate || '').slice(0, 10) : ''
+          const base = {
+            patientId,
+            patientName,
+            fileNumber,
+            fdi: 0,
+            isGeneral: true,
+            isOrthodontic: true,
+            isOrthoSessionRule: true,
+            businessDate: e.date,
+            undated: false,
+            clinicKey: meta.key,
+            clinicLabel: meta.clinicLabel,
+            doctorName: meta.name,
+            providerUserId: meta.userId,
+            noShare: meta.noShare,
+            orthoCaseId: orthoCase._id ? String(orthoCase._id) : '',
+            sessionId: e.installmentId || '',
+            sessionDate,
+          }
+          if (e.kind === 'payment') {
+            if (clinic) {
+              clinic.proceduresSyp += e.amountSyp
+              clinic.paidSyp += e.amountSyp
+              clinic.orthoRuleCollectedSyp += e.amountSyp
+            }
+            rows.push({
+              ...base,
+              kind: 'collection',
+              id: `ortho-col-${String(orthoCase._id)}-${rows.length}`,
+              procedureDescription: `تقويم — ${title} — تحصيل جلسة${sessionDate ? ` ${sessionDate}` : ''}`,
+              amountSyp: e.amountSyp,
+            })
+          } else {
+            const cost = -e.amountSyp
+            if (clinic) {
+              clinic.labCount += 1
+              clinic.labsSyp += cost
+              clinic.orthoSupplySyp = roundMoney((clinic.orthoSupplySyp || 0) + cost)
+              clinic.orthoRuleSuppliesSyp += cost
+            }
+            rows.push({
+              ...base,
+              kind: 'lab',
+              isOrthoSupply: true,
+              id: `ortho-sup-${e.supplyId || rows.length}`,
+              labName: e.name,
+              procedureDescription: `مستلزم جلسة تقويم — ${e.name}${e.quantity !== 1 ? ` × ${e.quantity}` : ''}${sessionDate ? ` (جلسة ${sessionDate})` : ''}`,
+              amountSyp: cost,
+              amountUsd: 0,
+              amountSypOnly: cost,
+            })
+          }
+        }
+        continue
+      }
       /** إجمالي الخطة يدخل حصة الطبيب كاملاً بتاريخ بدء الحالة؛ الأقساط عندها للعرض والتحصيل فقط */
       const planCost = orthoCasePlanCostSyp(orthoCase)
       const planIsShareBase = planCost > 0
@@ -1356,21 +1484,31 @@ export async function listDentalClinicSessions({ from, to, clinicKey = '' }) {
       const cashRuleLabsSyp = roundMoney(c.cashRuleLabsSyp)
       const cashRuleCollectedSyp = roundMoney(c.cashRuleCollectedSyp)
       const cashRuleConsumablesSyp = roundMoney(c.cashRuleConsumablesSyp)
+      const orthoRuleCollectedSyp = roundMoney(c.orthoRuleCollectedSyp)
+      const orthoRuleSuppliesSyp = roundMoney(c.orthoRuleSuppliesSyp)
       /** قد يكون سالباً حتى لا تضيع تكاليف الفترة عند الفلترة الشهرية */
       const accrualShareBaseSyp =
-        proceduresSyp - cashRuleProceduresSyp - (labsForShareSyp - cashRuleLabsSyp)
-      /** الإجراءات العامة (قاعدة الجلسات): المحصّل − المستهلكات − مخابرها/تخديرها */
+        proceduresSyp -
+        cashRuleProceduresSyp -
+        orthoRuleCollectedSyp -
+        (labsForShareSyp - cashRuleLabsSyp - orthoRuleSuppliesSyp)
+      /** الإجراءات العامة (قاعدة الجلسات): المحصّل − المستهلكات − مخابرها/تخديرها، × نسبة الطبيب */
       const generalCashBaseSyp = cashRuleCollectedSyp - cashRuleConsumablesSyp - cashRuleLabsSyp
+      /** جلسات التقويم: المحصّل − مستلزمات الجلسات، بالتقسيم الثلاثي */
+      const orthoSessionBaseSyp = orthoRuleCollectedSyp - orthoRuleSuppliesSyp
       const eliasPct = dentalSharePercentFor({ isElias: true }, ctx)
-      const cashRatio = generalCashShareRatio({ isElias, eliasPercent: eliasPct })
+      const cashRatio = generalCashShareRatio({ sharePercent })
+      const orthoRatio = orthoDoctorRatio({ isElias, eliasPercent: eliasPct })
       const shareSyp = combinedShareSyp({
         accrualBaseSyp: accrualShareBaseSyp,
         sharePercent,
         cashBaseSyp: generalCashBaseSyp,
         cashRatio,
+        orthoBaseSyp: orthoSessionBaseSyp,
+        orthoRatio,
       })
-      const hasCashRule = cashRuleCollectedSyp !== 0 || cashRuleConsumablesSyp !== 0 || cashRuleLabsSyp !== 0
-      const noShare = sharePercent <= 0 && !(hasCashRule && cashRatio > 0)
+      const hasOrthoRule = orthoRuleCollectedSyp !== 0 || orthoRuleSuppliesSyp !== 0
+      const noShare = sharePercent <= 0 && !(hasOrthoRule && orthoRatio > 0)
       return {
         ...c,
         proceduresSyp,
@@ -1378,7 +1516,7 @@ export async function listDentalClinicSessions({ from, to, clinicKey = '' }) {
         remainingSyp: roundMoney(c.remainingSyp),
         labsSyp,
         labsForShareSyp: roundMoney(labsForShareSyp),
-        shareBaseSyp: roundMoney(accrualShareBaseSyp + generalCashBaseSyp),
+        shareBaseSyp: roundMoney(accrualShareBaseSyp + generalCashBaseSyp + orthoSessionBaseSyp),
         accrualShareBaseSyp: roundMoney(accrualShareBaseSyp),
         generalCashBaseSyp: roundMoney(generalCashBaseSyp),
         generalCashSharePercent: Math.round(cashRatio * 1e6) / 1e4,
@@ -1386,6 +1524,10 @@ export async function listDentalClinicSessions({ from, to, clinicKey = '' }) {
         cashRuleLabsSyp,
         cashRuleCollectedSyp,
         cashRuleConsumablesSyp,
+        orthoRuleCollectedSyp,
+        orthoRuleSuppliesSyp,
+        orthoSessionBaseSyp: roundMoney(orthoSessionBaseSyp),
+        orthoSharePercent: Math.round(orthoRatio * 1e6) / 1e4,
         orthoSupplySyp,
         sharePercent,
         shareSyp,
@@ -1517,6 +1659,34 @@ export async function listDentalPatientsAccounts({ q = '' } = {}) {
       pushProcedure(tr, { fdi: 0, isGeneral: true })
     }
     for (const orthoCase of p.dentalChart?.orthodonticCases || []) {
+      const planCost = orthoCasePlanCostSyp(orthoCase)
+      if (isOrthoSessionRule(orthoCase) && planCost > 0) {
+        /**
+         * جلسات التقويم: الحساب على إجمالي خطة العلاج (مثلاً 700) − المدفوع فعلياً في كل الجلسات (300)
+         * = المتبقي (400). الأقساط غير المسدّدة لا تُحسب مرتين لأن المتبقي من الخطة يشملها.
+         */
+        const title = String(orthoCase.title || 'تقويم').trim() || 'تقويم'
+        pushProcedure(
+          {
+            _id: orthoCase._id,
+            procedureDescription: `تقويم — ${title} (خطة العلاج)`,
+            totalCostSyp: planCost,
+            totalCostUsd: Math.max(0, Number(orthoCase.totalCostUsd) || 0),
+            doctorName: orthoCase.doctorName,
+            providerUserId: orthoCase.providerUserId,
+            providerKey: orthoCase.providerKey,
+            businessDate: orthoCasePlanBusinessDate(orthoCase),
+            payments: (orthoCase.installments || []).flatMap((inst) => inst.payments || []),
+          },
+          { fdi: 0, isGeneral: true },
+        )
+        const last = procedures[procedures.length - 1]
+        if (last) {
+          last.isOrthoPlan = true
+          last.billingStatus = last.remainingSyp > 0 ? 'pending_payment' : 'paid'
+        }
+        continue
+      }
       for (const inst of orthoCase.installments || []) {
         const tr = orthoInstallmentAsTreatment(orthoCase, inst)
         pushProcedure(tr, { fdi: 0, isGeneral: true })

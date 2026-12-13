@@ -227,10 +227,15 @@ const dentalChartTreatmentSchema = new mongoose.Schema(
     generalAnesthesiaUsdSypRate: { type: Number, default: 0, min: 0 },
     /**
      * قاعدة عمولة الإجراء العام: '' = القاعدة القديمة (سجلات سابقة لا يُعاد احتسابها)،
-     * 'cash_sessions_v1' = (المحصّل في الجلسة − مستهلكاتها) ÷ 3
+     * 'cash_sessions_v1' = (المحصّل في الجلسة − مستهلكاتها) × نسبة الطبيب (لا تقسيم على ثلاثة)
      */
     commissionRule: { type: String, default: '', trim: true, maxlength: 40 },
     sessions: { type: [generalTreatmentSessionSchema], default: [] },
+    /**
+     * مفتاح ثابت يولّده المتصفح للإجراء الجديد قبل أن يحصل على _id من الخادم.
+     * إعادة إرسال نفس الإجراء (حفظ تلقائي + يدوي، إعادة محاولة) تُطابَق به ولا تُنشئ سجلاً ثانياً.
+     */
+    clientKey: { type: String, default: '', trim: true, maxlength: 80 },
   },
   { _id: true },
 )
@@ -277,6 +282,10 @@ const dentalOrthoInstallmentSchema = new mongoose.Schema(
 const dentalOrthoSupplySchema = new mongoose.Schema(
   {
     name: { type: String, default: '', trim: true, maxlength: 200 },
+    /** الكمية المستهلكة (amountSyp/amountUsd = التكلفة الإجمالية لهذا السطر) */
+    quantity: { type: Number, default: 1, min: 0 },
+    /** الجلسة (القسط) التي استُهلك فيها المستلزم — قاعدة ortho_sessions_v1 */
+    installmentId: { type: mongoose.Schema.Types.ObjectId, default: null },
     amountSyp: { type: Number, default: 0, min: 0 },
     amountUsd: { type: Number, default: 0, min: 0 },
     costUsdSypRate: { type: Number, default: 0, min: 0 },
@@ -299,6 +308,11 @@ const dentalOrthoCaseSchema = new mongoose.Schema(
     notes: { type: String, default: '', trim: true, maxlength: 2000 },
     startedAt: { type: String, default: '' },
     active: { type: Boolean, default: true },
+    /**
+     * '' = القاعدة القديمة (إجمالي الخطة بتاريخ البدء × نسبة الطبيب)،
+     * 'ortho_sessions_v1' = لكل جلسة: (المحصّل − مستلزماتها) بالتقسيم الثلاثي، والخطة لا تُعد إيراداً قبل تحصيلها
+     */
+    commissionRule: { type: String, default: '', trim: true, maxlength: 40 },
     installments: { type: [dentalOrthoInstallmentSchema], default: [] },
     supplies: { type: [dentalOrthoSupplySchema], default: [] },
   },
@@ -393,5 +407,7 @@ const patientSchema = new mongoose.Schema(
 )
 
 patientSchema.index({ name: 'text' })
+/** قائمة المرضى مرتبة بآخر تعديل */
+patientSchema.index({ updatedAt: -1 })
 
 export const Patient = mongoose.model('Patient', patientSchema)

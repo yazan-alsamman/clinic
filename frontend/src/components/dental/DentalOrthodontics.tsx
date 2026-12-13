@@ -20,7 +20,16 @@ import {
   type DentalOrthodonticCase,
   type DentalOrthoInstallment,
   type DentalOrthoSupply,
+  type OrthoCaseSessionsView,
 } from './dentalChartTypes'
+
+const ORTHO_SESSION_RULE = 'ortho_sessions_v1'
+
+function fmtSyp(n: number | null | undefined) {
+  return `${Math.round(Number(n) || 0).toLocaleString('ar-SY')} ل.س`
+}
+
+type SessionSupplyDraft = { name: string; quantity: number; costSyp: number }
 import type { DentalProviderOption } from './ToothTreatmentModal'
 
 type Props = {
@@ -68,6 +77,13 @@ export function DentalOrthodontics({ patientId, canEdit, onFinanceChanged }: Pro
   const [instAmountUsd, setInstAmountUsd] = useState(0)
   const [instDate, setInstDate] = useState(todayIsoDate)
   const [instNote, setInstNote] = useState('')
+  /** مستلزمات الجلسة الجديدة (تُربط بالجلسة نفسها وتُطرح من دفعتها قبل الحصص) */
+  const [instSupplies, setInstSupplies] = useState<SessionSupplyDraft[]>([])
+  const [instSupName, setInstSupName] = useState('')
+  const [instSupQty, setInstSupQty] = useState(1)
+  const [instSupCost, setInstSupCost] = useState(0)
+  const [extraSupplyQty, setExtraSupplyQty] = useState(1)
+  const [extraSupplyInstallmentId, setExtraSupplyInstallmentId] = useState('')
 
   /** إضافة مستلزم لحالة تقويم موجودة */
   const [supplyCaseIdx, setSupplyCaseIdx] = useState<number | null>(null)
@@ -122,6 +138,27 @@ export function DentalOrthodontics({ patientId, canEdit, onFinanceChanged }: Pro
     setInstAmountUsd(0)
     setInstDate(todayIsoDate())
     setInstNote('')
+    setInstSupplies([])
+    setInstSupName('')
+    setInstSupQty(1)
+    setInstSupCost(0)
+  }
+
+  function addInstSupplyDraft() {
+    const name = instSupName.trim()
+    if (!name) {
+      setErr('أدخل اسم المستلزم')
+      return
+    }
+    if (!(instSupCost > 0)) {
+      setErr('أدخل تكلفة المستلزم')
+      return
+    }
+    setInstSupplies((prev) => [...prev, { name, quantity: instSupQty > 0 ? instSupQty : 1, costSyp: instSupCost }])
+    setInstSupName('')
+    setInstSupQty(1)
+    setInstSupCost(0)
+    setErr('')
   }
 
   function resetExtraSupplyForm() {
@@ -129,6 +166,8 @@ export function DentalOrthodontics({ patientId, canEdit, onFinanceChanged }: Pro
     setExtraSupplySyp(0)
     setExtraSupplyUsd(0)
     setExtraSupplyDate(todayIsoDate())
+    setExtraSupplyQty(1)
+    setExtraSupplyInstallmentId('')
   }
 
   async function addSupplyToCase() {
@@ -149,10 +188,12 @@ export function DentalOrthodontics({ patientId, canEdit, onFinanceChanged }: Pro
       {
         ...emptyOrthoSupply(),
         name,
+        quantity: extraSupplyQty > 0 ? extraSupplyQty : 1,
         amountSyp: extraSupplySyp,
         amountUsd: extraSupplyUsd,
         costUsdSypRate: extraSupplyUsd > 0 ? rate || 0 : 0,
         businessDate: extraSupplyDate || todayIsoDate(),
+        installmentId: extraSupplyInstallmentId || null,
       },
       rate,
     )
@@ -183,6 +224,8 @@ export function DentalOrthodontics({ patientId, canEdit, onFinanceChanged }: Pro
         .filter(orthodonticCaseHasData)
         .map((c) => ({
           ...c,
+          /** السجل المالي محسوب في الخادم — لا يُرسل */
+          sessionsView: undefined,
           title: String(c.title || 'تقويم').trim() || 'تقويم',
           notes: String(c.notes || '').trim(),
           installments: (c.installments || []).map((x) =>
@@ -217,9 +260,7 @@ export function DentalOrthodontics({ patientId, canEdit, onFinanceChanged }: Pro
         normalizeOrthodonticCase(c, rate),
       )
       setCases(list.filter(orthodonticCaseHasData))
-      setOkMsg(
-        'تم الحفظ — إجمالي الخطة يدخل حصة الطبيب فوراً بعد طرح المستلزمات (مثل المخبر)',
-      )
+      setOkMsg('تم الحفظ')
       return true
     } catch (e) {
       setErr(e instanceof ApiError ? e.message : 'تعذر حفظ التقويم')
@@ -310,9 +351,26 @@ export function DentalOrthodontics({ patientId, canEdit, onFinanceChanged }: Pro
       },
       rate,
     )
+    const sessionSupplies = instSupplies.map((d) =>
+      normalizeOrthoSupply(
+        {
+          ...emptyOrthoSupply(),
+          name: d.name,
+          quantity: d.quantity,
+          amountSyp: d.costSyp,
+          businessDate: instDate,
+          installmentId: inst.id || null,
+        },
+        rate,
+      ),
+    )
     const next = cases.map((c, i) =>
       i === installCaseIdx
-        ? { ...c, installments: [...(c.installments || []), inst] }
+        ? {
+            ...c,
+            installments: [...(c.installments || []), inst],
+            supplies: [...(c.supplies || []), ...sessionSupplies],
+          }
         : c,
     )
     const ok = await saveAll(next)
@@ -438,9 +496,9 @@ export function DentalOrthodontics({ patientId, canEdit, onFinanceChanged }: Pro
     <div className="card" style={{ marginBottom: '1rem' }}>
       <h2 className="card-title">تقويم</h2>
       <p style={{ marginTop: '-0.35rem', marginBottom: '1rem', color: 'var(--text-muted)', fontSize: '0.88rem' }}>
-        عند إنشاء حالة التقويم اختر الطبيب وأضف المستلزمات (اسم وسعر). يمكن إضافة أقساط ومستلزمات للحالة لاحقاً.
-        إجمالي الخطة يُضاف لحصة الطبيب كاملاً بتاريخ بدء الحالة بعد طرح المستلزمات، حتى لو لم يسدّد المريض بعد؛
-        الأقساط للتحصيل فقط. إن لم يُدخل إجمالي الخطة تُحتسب الحصة على كل قسط بتاريخه.
+        إجمالي الخطة هو قيمة العلاج؛ كل جلسة تُسجَّل بدفعتها ومستلزماتها. ما يدخل الصندوق هو المبلغ المحصّل فعلاً،
+        والمتبقي على المريض = إجمالي الخطة − المدفوع. لكل جلسة: الصافي = الدفعة − مستلزمات الجلسة، ويُقسم الصافي
+        على ثلاثة (33.33% لكل طرف). الحالات المسجلة قبل هذا التحديث تبقى على قاعدتها السابقة حتى تُرحَّل.
         {canForceDelete
           ? ' مدير النظام يستطيع حذف الحالة أو أي دفعة حتى بعد التحصيل، ويُحذف معها السجل المالي.'
           : ''}
@@ -523,6 +581,10 @@ export function DentalOrthodontics({ patientId, canEdit, onFinanceChanged }: Pro
                       ) : null}
                     </div>
 
+                    {c.commissionRule === ORTHO_SESSION_RULE && c.sessionsView ? (
+                      <OrthoSessionsHistory view={c.sessionsView} />
+                    ) : null}
+
                     {(c.supplies || []).length > 0 ? (
                       <div className="table-wrap" style={{ marginBottom: '0.75rem' }}>
                         <strong style={{ display: 'block', fontSize: '0.88rem', marginBottom: '0.35rem' }}>
@@ -533,7 +595,9 @@ export function DentalOrthodontics({ patientId, canEdit, onFinanceChanged }: Pro
                             <tr>
                               <th>التاريخ</th>
                               <th>المستلزم</th>
-                              <th>السعر</th>
+                              <th>الكمية</th>
+                              <th>التكلفة</th>
+                              <th>الجلسة</th>
                               {canEdit ? <th></th> : null}
                             </tr>
                           </thead>
@@ -543,7 +607,14 @@ export function DentalOrthodontics({ patientId, canEdit, onFinanceChanged }: Pro
                                 <tr key={s.id || `sup-${caseIdx}-${supplyIdx}`}>
                                   <td>{s.businessDate || '—'}</td>
                                   <td>{s.name.trim() || '—'}</td>
+                                  <td>{s.quantity ?? 1}</td>
                                   <td>{formatEnteredAmount(s.amountSyp, s.amountUsd)}</td>
+                                  <td>
+                                    {(() => {
+                                      const n = (c.installments || []).findIndex((x) => x.id && x.id === s.installmentId)
+                                      return n >= 0 ? `جلسة ${n + 1}` : '—'
+                                    })()}
+                                  </td>
                                   {canEdit ? (
                                     <td>
                                       <button
@@ -572,7 +643,7 @@ export function DentalOrthodontics({ patientId, canEdit, onFinanceChanged }: Pro
                     ) : (
                       <div className="table-wrap" style={{ marginBottom: '0.65rem' }}>
                         <strong style={{ display: 'block', fontSize: '0.88rem', marginBottom: '0.35rem' }}>
-                          الأقساط
+                          {c.commissionRule === ORTHO_SESSION_RULE ? 'الجلسات (للتحصيل)' : 'الأقساط'}
                         </strong>
                         <table className="data-table">
                           <thead>
@@ -651,7 +722,7 @@ export function DentalOrthodontics({ patientId, canEdit, onFinanceChanged }: Pro
                           setOkMsg('')
                         }}
                       >
-                        + إضافة قسط لهذه الحالة
+                        {c.commissionRule === ORTHO_SESSION_RULE ? '+ جلسة جديدة (دفعة + مستلزمات)' : '+ إضافة قسط لهذه الحالة'}
                       </button>
                     ) : null}
                     {canEdit ? (
@@ -693,8 +764,38 @@ export function DentalOrthodontics({ patientId, canEdit, onFinanceChanged }: Pro
                 مستلزم جديد — {cases[supplyCaseIdx].title || 'تقويم'} ({cases[supplyCaseIdx].doctorName})
               </strong>
               <p style={{ margin: 0, fontSize: '0.8rem', color: 'var(--text-muted)' }}>
-                يُطرح من أساس حصة الطبيب بتاريخ المستلزم قبل حساب النسبة.
+                يُطرح من أساس حصة الطبيب قبل حساب النسبة. اربطه بالجلسة التي استُهلك فيها ليُطرح من دفعتها.
               </p>
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(140px, 1fr))', gap: '0.55rem' }}>
+                <div>
+                  <label className="form-label">الجلسة</label>
+                  <select
+                    className="select"
+                    value={extraSupplyInstallmentId}
+                    onChange={(e) => setExtraSupplyInstallmentId(e.target.value)}
+                    disabled={saving}
+                  >
+                    <option value="">— غير مرتبط بجلسة —</option>
+                    {(cases[supplyCaseIdx].installments || []).map((x, n) =>
+                      x.id ? (
+                        <option key={x.id} value={x.id}>
+                          جلسة {n + 1} — {x.businessDate}
+                        </option>
+                      ) : null,
+                    )}
+                  </select>
+                </div>
+                <div>
+                  <label className="form-label">الكمية</label>
+                  <input
+                    className="input"
+                    inputMode="decimal"
+                    value={String(extraSupplyQty)}
+                    onChange={(e) => setExtraSupplyQty(Math.max(0, Number(e.target.value.replace(/[^\d.]/g, '')) || 0))}
+                    disabled={saving}
+                  />
+                </div>
+              </div>
               <div>
                 <label className="form-label">اسم المستلزم</label>
                 <input
@@ -713,7 +814,7 @@ export function DentalOrthodontics({ patientId, canEdit, onFinanceChanged }: Pro
                 }}
               >
                 <div>
-                  <label className="form-label">السعر (ل.س)</label>
+                  <label className="form-label">التكلفة الإجمالية (ل.س)</label>
                   <input
                     className="input"
                     inputMode="numeric"
@@ -787,8 +888,13 @@ export function DentalOrthodontics({ patientId, canEdit, onFinanceChanged }: Pro
               }}
             >
               <strong style={{ fontSize: '0.92rem' }}>
-                قسط جديد — {cases[installCaseIdx].title || 'تقويم'} ({cases[installCaseIdx].doctorName})
+                {cases[installCaseIdx].commissionRule === ORTHO_SESSION_RULE ? 'جلسة جديدة' : 'قسط جديد'} —{' '}
+                {cases[installCaseIdx].title || 'تقويم'} ({cases[installCaseIdx].doctorName})
               </strong>
+              <p style={{ margin: 0, fontSize: '0.8rem', color: 'var(--text-muted)' }}>
+                المبلغ = ما سيدفعه المريض في هذه الجلسة (يُرسل للتحصيل). ما يُحصَّل فعلاً هو ما يدخل الصندوق، ويُحدَّث
+                المدفوع والمتبقي تلقائياً.
+              </p>
               <div
                 style={{
                   display: 'grid',
@@ -844,6 +950,67 @@ export function DentalOrthodontics({ patientId, canEdit, onFinanceChanged }: Pro
                   />
                 </div>
               </div>
+              <div style={{ borderTop: '1px dashed var(--border)', paddingTop: '0.55rem' }}>
+                <strong style={{ fontSize: '0.86rem' }}>مستلزمات هذه الجلسة</strong>
+                {instSupplies.length > 0 ? (
+                  <ul style={{ margin: '0.35rem 0', paddingInlineStart: '1.2rem', fontSize: '0.85rem' }}>
+                    {instSupplies.map((d, n) => (
+                      <li key={`${d.name}-${n}`}>
+                        {d.name} × {d.quantity} — {fmtSyp(d.costSyp)}{' '}
+                        <button
+                          type="button"
+                          className="btn btn-ghost"
+                          style={{ fontSize: '0.75rem' }}
+                          disabled={saving}
+                          onClick={() => setInstSupplies((prev) => prev.filter((_, j) => j !== n))}
+                        >
+                          حذف
+                        </button>
+                      </li>
+                    ))}
+                    <li style={{ listStyle: 'none', color: 'var(--text-muted)' }}>
+                      إجمالي المستلزمات: {fmtSyp(instSupplies.reduce((a, d) => a + d.costSyp, 0))}
+                    </li>
+                  </ul>
+                ) : null}
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(120px, 1fr))', gap: '0.5rem', marginTop: '0.35rem' }}>
+                  <input
+                    className="input"
+                    placeholder="اسم المستلزم"
+                    value={instSupName}
+                    onChange={(e) => setInstSupName(e.target.value)}
+                    disabled={saving}
+                  />
+                  <input
+                    className="input"
+                    inputMode="decimal"
+                    placeholder="الكمية"
+                    value={String(instSupQty)}
+                    onChange={(e) => setInstSupQty(Math.max(0, Number(e.target.value.replace(/[^\d.]/g, '')) || 0))}
+                    disabled={saving}
+                  />
+                  <input
+                    className="input"
+                    inputMode="numeric"
+                    placeholder="التكلفة الإجمالية (ل.س)"
+                    value={instSupCost ? String(instSupCost) : ''}
+                    onChange={(e) =>
+                      setInstSupCost(Math.max(0, Math.round(Number(e.target.value.replace(/[^\d]/g, '')) || 0)))
+                    }
+                    disabled={saving}
+                  />
+                  <button type="button" className="btn btn-secondary" disabled={saving} onClick={addInstSupplyDraft}>
+                    + مستلزم
+                  </button>
+                </div>
+                {instAmountSyp > 0 ? (
+                  <p style={{ margin: '0.45rem 0 0', fontSize: '0.82rem', color: 'var(--text-muted)' }}>
+                    إذا دُفع المبلغ كاملاً: الصافي = {fmtSyp(instAmountSyp)} −{' '}
+                    {fmtSyp(instSupplies.reduce((a, d) => a + d.costSyp, 0))} ={' '}
+                    {fmtSyp(instAmountSyp - instSupplies.reduce((a, d) => a + d.costSyp, 0))}
+                  </p>
+                ) : null}
+              </div>
               <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '0.5rem', flexWrap: 'wrap' }}>
                 <button
                   type="button"
@@ -862,7 +1029,11 @@ export function DentalOrthodontics({ patientId, canEdit, onFinanceChanged }: Pro
                   disabled={saving}
                   onClick={() => void addInstallment()}
                 >
-                  {saving ? 'جاري الحفظ…' : 'حفظ القسط للتحصيل'}
+                  {saving
+                    ? 'جاري الحفظ…'
+                    : cases[installCaseIdx].commissionRule === ORTHO_SESSION_RULE
+                      ? 'حفظ الجلسة وإرسال الدفعة للتحصيل'
+                      : 'حفظ القسط للتحصيل'}
                 </button>
               </div>
             </div>
@@ -1100,6 +1271,91 @@ export function DentalOrthodontics({ patientId, canEdit, onFinanceChanged }: Pro
           ) : null}
         </>
       )}
+    </div>
+  )
+}
+
+/** السجل المالي لكل جلسة: الدفعة، المستلزمات، الصافي، التقسيم الثلاثي، حصة الطبيب، والمتبقي بعد الجلسة */
+function OrthoSessionsHistory({ view }: { view: OrthoCaseSessionsView }) {
+  const t = view.totals
+  return (
+    <div style={{ marginBottom: '0.85rem' }}>
+      <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.4rem 1.1rem', fontSize: '0.86rem', marginBottom: '0.5rem' }}>
+        <span>
+          إجمالي قيمة العلاج: <strong>{fmtSyp(t.totalValueSyp)}</strong>
+        </span>
+        <span>
+          المدفوع: <strong style={{ color: 'var(--success)' }}>{fmtSyp(t.collectedSyp)}</strong>
+        </span>
+        <span>
+          المتبقي: <strong style={{ color: t.remainingSyp > 0 ? 'var(--danger)' : undefined }}>{fmtSyp(t.remainingSyp)}</strong>
+        </span>
+        <span>المستلزمات: {fmtSyp(t.suppliesSyp)}</span>
+        <span>الصافي: {fmtSyp(t.netSyp)}</span>
+        <span>
+          حصة الطبيب ({view.doctorSharePercent}%): {fmtSyp(t.doctorShareSyp)}
+        </span>
+      </div>
+      {view.sessions.length > 0 ? (
+        <div className="table-wrap">
+          <strong style={{ display: 'block', fontSize: '0.88rem', marginBottom: '0.35rem' }}>السجل المالي للجلسات</strong>
+          <table className="data-table" style={{ fontSize: '0.84rem' }}>
+            <thead>
+              <tr>
+                <th>#</th>
+                <th>التاريخ</th>
+                <th>الدفعة المستلمة</th>
+                <th>المستلزمات</th>
+                <th>الصافي</th>
+                <th>التقسيم (3 × 33.33%)</th>
+                <th>حصة الطبيب</th>
+                <th>المتبقي بعد الجلسة</th>
+              </tr>
+            </thead>
+            <tbody>
+              {view.sessions.map((r) => (
+                <tr key={r.id}>
+                  <td>{r.index}</td>
+                  <td>
+                    {r.sessionDate}
+                    {r.note ? <div style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>{r.note}</div> : null}
+                  </td>
+                  <td>
+                    {fmtSyp(r.collectedSyp)}
+                    {r.unpaidSyp > 0 ? (
+                      <div style={{ fontSize: '0.75rem', color: 'var(--warning)' }}>
+                        غير مسدّد من الجلسة: {fmtSyp(r.unpaidSyp)}
+                      </div>
+                    ) : null}
+                    {r.payments.length > 1 ? (
+                      <div style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>
+                        {r.payments.map((p) => `${p.paidAt}: ${fmtSyp(p.amountSyp)}`).join(' · ')}
+                      </div>
+                    ) : null}
+                  </td>
+                  <td>
+                    {fmtSyp(r.suppliesSyp)}
+                    {r.supplies.length ? (
+                      <div style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>
+                        {r.supplies.map((x) => `${x.name} × ${x.quantity}`).join('، ')}
+                      </div>
+                    ) : null}
+                  </td>
+                  <td>{fmtSyp(r.netSyp)}</td>
+                  <td style={{ fontSize: '0.78rem' }}>{r.triSplitSyp.map((x) => fmtSyp(x)).join(' / ')}</td>
+                  <td>{fmtSyp(r.doctorShareSyp)}</td>
+                  <td>{r.remainingAfterSyp == null ? '—' : fmtSyp(r.remainingAfterSyp)}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      ) : null}
+      {view.unlinkedSupplies.length > 0 ? (
+        <p style={{ margin: '0.35rem 0 0', fontSize: '0.8rem', color: 'var(--text-muted)' }}>
+          مستلزمات غير مرتبطة بجلسة ({fmtSyp(t.unlinkedSuppliesSyp)}) تُطرح بتاريخها من أساس الحصة.
+        </p>
+      ) : null}
     </div>
   )
 }

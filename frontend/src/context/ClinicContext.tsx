@@ -9,6 +9,7 @@ import {
 } from 'react'
 import { api } from '../api/client'
 import { useAuth } from './AuthContext'
+import { usePolling } from '../utils/usePolling'
 
 interface SystemStatus {
   businessDate: string
@@ -76,15 +77,12 @@ export function ClinicProvider({ children }: { children: ReactNode }) {
     if (user) void refreshSystem()
   }, [user, refreshSystem])
 
-  useEffect(() => {
-    if (!user) return
-    const intervalMs =
-      user.role === 'reception' || user.role === 'super_admin' ? 5000 : 15000
-    const id = window.setInterval(() => {
-      void refreshSystem()
-    }, intervalMs)
-    return () => window.clearInterval(id)
-  }, [user, refreshSystem])
+  /** حالة يوم العمل: بلا طلبات متراكمة، ومتوقفة والتبويب مخفي (كانت كل 5 ثوانٍ دون شروط) */
+  usePolling(
+    () => refreshSystem(),
+    user?.role === 'reception' || user?.role === 'super_admin' ? 10_000 : 30_000,
+    Boolean(user),
+  )
 
   const startDay = useCallback(
     async (input: { room1MeterStart: number; room2MeterStart: number; usdSypRate: number }) => {

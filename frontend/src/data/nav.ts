@@ -18,6 +18,7 @@ export const navItems: { key: NavKey; path: string; label: string }[] = [
   { key: 'admin_users', path: '/admin/users', label: 'المستخدمون' },
   { key: 'admin_doctor_shares', path: '/admin/doctor-shares', label: 'نسب الأطباء' },
   { key: 'admin_skin_procedures', path: '/admin/skin-procedures', label: 'إجراءات البشرة' },
+  { key: 'admin_skin_analytics', path: '/admin/skin-analytics', label: 'تقارير البشرة' },
   { key: 'admin_clinic_sessions', path: '/admin/clinic-sessions', label: 'جلسات العيادة' },
   { key: 'admin_dental_clinics', path: '/admin/dental-clinics', label: 'عيادات الأسنان' },
   { key: 'admin_dental_patients', path: '/admin/dental-patients', label: 'مرضى الأسنان' },

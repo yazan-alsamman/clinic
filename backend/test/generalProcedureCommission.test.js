@@ -103,29 +103,30 @@ function stubFinanceModels(patients, { doctorPercent = 30, eliasPercent = 0 } = 
 
 afterEach(() => mock.restoreAll())
 
-describe('Test A — نسبة العمولة الصحيحة (ثلث وليس 30٪)', () => {
-  test('600 محصّل − 100 مستهلكات = 500 → 166.67', () => {
+describe('Test A — الإجراء العام على نسبة الطبيب (لا يُقسّم على ثلاثة إطلاقاً)', () => {
+  test('600 محصّل − 100 مستهلكات = 500 × نسبة الطبيب 30٪ → 150', () => {
     const tr = cashTreatment({ totalCostSyp: 600 })
     const s = openSession(tr, { sessionDate: '2026-11-01', actor: NURSE })
     addConsumable(tr, s._id, { name: 'قفازات وخيوط', amountSyp: 100 }, { actor: NURSE })
     tr.payments.push({ amountSyp: 600, paidAt: '2026-11-01', sessionId: s._id })
-    const view = buildGeneralTreatmentSessionsView(tr, { decimals: 2 })
+    const view = buildGeneralTreatmentSessionsView(tr, { decimals: 2, sharePercent: 30 })
     assert.equal(view.sessions[0].collectedSyp, 600)
     assert.equal(view.sessions[0].consumablesSyp, 100)
     assert.equal(view.sessions[0].netSyp, 500)
-    assert.equal(view.sessions[0].commissionSyp, 166.67)
-    assert.notEqual(view.sessions[0].commissionSyp, 150) // 30٪
-    assert.notEqual(view.sessions[0].commissionSyp, 166.5) // 33.3٪
+    assert.equal(view.sessions[0].commissionSyp, 150)
+    assert.notEqual(view.sessions[0].commissionSyp, 166.67) // لا ثلث
+    assert.equal(view.sharePercent, 30)
   })
 
-  test('الثلث بالضبط بدقة الليرة (تقريب واحد في النهاية)', () => {
-    assert.equal(doctorCommissionFromNet(500_000), 166_667)
-    assert.equal(doctorCommissionFromNet(500, { decimals: 2 }), 166.67)
-    assert.equal(doctorCommissionFromNet(1_020, { decimals: 2 }), 340)
-    assert.equal(doctorCommissionFromNet(0), 0)
+  test('العمولة = الصافي × النسبة، تقريب واحد في النهاية', () => {
+    assert.equal(doctorCommissionFromNet(500_000, { sharePercent: 30 }), 150_000)
+    assert.equal(doctorCommissionFromNet(500_000, { sharePercent: 40 }), 200_000)
+    assert.equal(doctorCommissionFromNet(1_020, { decimals: 2, sharePercent: 40 }), 408)
+    assert.equal(doctorCommissionFromNet(500_000, { sharePercent: 0 }), 0)
+    assert.equal(doctorCommissionFromNet(0, { sharePercent: 30 }), 0)
   })
 
-  test('الخدمة المالية تستخدم الثلث حتى لو كانت نسبة الطبيب المحفوظة 30٪', async () => {
+  test('الخدمة المالية تستخدم نسبة الطبيب المحفوظة (30٪) لا الثلث', async () => {
     const tr = cashTreatment({ totalCostSyp: 600_000 })
     const s = openSession(tr, { sessionDate: '2026-11-03', actor: NURSE })
     addConsumable(tr, s._id, { name: 'مواد', amountSyp: 100_000 }, { actor: NURSE })
@@ -136,8 +137,8 @@ describe('Test A — نسبة العمولة الصحيحة (ثلث وليس 30�
     const sum = await summarizeDentalChartFinance({ from: '2026-11-01', to: '2026-11-30' })
     const row = sum.doctors.find((d) => String(d.userId) === String(DOCTOR_ID))
     assert.equal(row.generalCashBaseSyp, 500_000)
-    assert.equal(row.shareSyp, 166_667)
-    assert.notEqual(row.shareSyp, 150_000)
+    assert.equal(row.shareSyp, 150_000)
+    assert.notEqual(row.shareSyp, 166_667)
     assert.equal(sum.generalConsumablesTotalSyp, 100_000)
   })
 })
@@ -159,19 +160,19 @@ describe('Test B — الأقساط: كل جلسة على ما حُصّل فيه
   }
 
   test('جدول الجلسات يطابق المتوقع', () => {
-    const view = buildGeneralTreatmentSessionsView(installmentsTreatment(), { decimals: 2 })
+    const view = buildGeneralTreatmentSessionsView(installmentsTreatment(), { decimals: 2, sharePercent: 30 })
     assert.deepEqual(
       view.sessions.map((s) => [s.collectedSyp, s.consumablesSyp, s.netSyp, s.commissionSyp]),
       [
-        [600, 100, 500, 166.67],
-        [300, 50, 250, 83.33],
-        [300, 30, 270, 90],
+        [600, 100, 500, 150],
+        [300, 50, 250, 75],
+        [300, 30, 270, 81],
       ],
     )
     assert.equal(view.totals.collectedSyp, 1200)
     assert.equal(view.totals.consumablesSyp, 180)
     assert.equal(view.totals.netSyp, 1020)
-    assert.equal(view.totals.commissionSyp, 340)
+    assert.equal(view.totals.commissionSyp, 306)
   })
 
   test('الجلسة الأولى لا تُحسب على كامل 1200 ولا على غير المحصّل', () => {
@@ -200,7 +201,7 @@ describe('Test B — الأقساط: كل جلسة على ما حُصّل فيه
       shares.push(sum.doctors.find((d) => String(d.userId) === String(DOCTOR_ID))?.shareSyp ?? 0)
       mock.restoreAll()
     }
-    assert.deepEqual(shares, [166_667, 83_333, 90_000])
+    assert.deepEqual(shares, [150_000, 75_000, 81_000]) // × 30٪
   })
 })
 
@@ -257,19 +258,19 @@ describe('Test D — تصحيح جلسة مغلقة', () => {
     return { tr, s1, s2 }
   }
 
-  test('إضافة 20 منسية للجلسة 1 → 120 مستهلكات، 480 صافي، 160 عمولة؛ الجلسة 2 لا تتغير', () => {
+  test('إضافة 20 منسية للجلسة 1 → 120 مستهلكات، 480 صافي، 144 عمولة (30٪)؛ الجلسة 2 لا تتغير', () => {
     const { tr, s1 } = closedTwoSessions()
-    const s2Before = buildGeneralTreatmentSessionsView(tr, { decimals: 2 }).sessions[1]
+    const s2Before = buildGeneralTreatmentSessionsView(tr, { decimals: 2, sharePercent: 30 }).sessions[1]
     addConsumable(
       tr,
       s1._id,
       { name: 'خيط جراحي منسي', amountSyp: 20 },
-      { actor: ADMIN, canCorrectClosed: true, reason: 'نُسي تسجيله', businessDate: '2026-12-10' },
+      { actor: ADMIN, canCorrectClosed: true, reason: 'نُسي تسجيله', businessDate: '2026-12-10', sharePercent: 30 },
     )
-    const view = buildGeneralTreatmentSessionsView(tr, { decimals: 2 })
+    const view = buildGeneralTreatmentSessionsView(tr, { decimals: 2, sharePercent: 30 })
     assert.equal(view.sessions[0].consumablesSyp, 120)
     assert.equal(view.sessions[0].netSyp, 480)
-    assert.equal(view.sessions[0].commissionSyp, 160)
+    assert.equal(view.sessions[0].commissionSyp, 144)
     assert.equal(view.sessions[0].consumables.at(-1).addedByName, ADMIN.name)
     assert.deepEqual(view.sessions[1], s2Before)
   })
@@ -334,21 +335,21 @@ describe('Test E — عمولة سبق تسجيلها/دفعها', () => {
       return sum.doctors.find((d) => String(d.userId) === String(DOCTOR_ID))?.shareSyp ?? 0
     }
     const novBefore = await shareFor('2026-11-01', '2026-11-30')
-    assert.equal(novBefore, 166_667) // سُجّلت/دُفعت للطبيب عن تشرين الثاني
+    assert.equal(novBefore, 150_000) // سُجّلت/دُفعت للطبيب عن تشرين الثاني (500,000 × 30٪)
 
     addConsumable(
       tr,
       s1._id,
       { name: 'منسي', amountSyp: 20_000 },
-      { actor: ADMIN, canCorrectClosed: true, reason: 'نُسي', businessDate: '2026-12-10' },
+      { actor: ADMIN, canCorrectClosed: true, reason: 'نُسي', businessDate: '2026-12-10', sharePercent: 30 },
     )
     assert.equal(await shareFor('2026-11-01', '2026-11-30'), novBefore) // لا تغيير صامت
     const dec = await shareFor('2026-12-01', '2026-12-31')
-    assert.equal(dec, -6_667) // تسوية صريحة: (−20,000) ÷ 3
+    assert.equal(dec, -6_000) // تسوية صريحة: (−20,000) × 30٪
     const adj = s1.adjustments[0]
-    assert.equal(adj.previousCommissionSyp, 166_667)
-    assert.equal(adj.newCommissionSyp, 160_000)
-    assert.equal(adj.commissionDeltaSyp, -6_667)
+    assert.equal(adj.previousCommissionSyp, 150_000)
+    assert.equal(adj.newCommissionSyp, 144_000)
+    assert.equal(adj.commissionDeltaSyp, -6_000)
     assert.equal(adj.businessDate, '2026-12-10')
     // الدفعة الأصلية لم تُلمس
     assert.equal(tr.payments[0].amountSyp, 600_000)
@@ -482,8 +483,8 @@ describe('Test G — مسار الإجراءات العامة الكامل', () 
     mock.restoreAll()
     const novRow = nov.doctors.find((d) => String(d.userId) === String(DOCTOR_ID))
     const decRow = dec.doctors.find((d) => String(d.userId) === String(DOCTOR_ID))
-    assert.equal(novRow.shareSyp, 166_667) // (600−100)÷3 — لا على 1.2 مليون
-    assert.equal(decRow.shareSyp, 83_333) // (300−50)÷3
+    assert.equal(novRow.shareSyp, 150_000) // (600−100) × 30٪ — لا على 1.2 مليون ولا ÷3
+    assert.equal(decRow.shareSyp, 75_000) // (300−50) × 30٪
     assert.equal(nov.totalRevenueSyp, 1_200_000) // الإيراد كما كان (سعر الإجراء بتاريخه)
 
     // 5) تقرير عيادات الأسنان يعرض التحصيل والمستهلكات لكل جلسة
@@ -492,16 +493,16 @@ describe('Test G — مسار الإجراءات العامة الكامل', () 
     const clinic = decList.clinics.find((c) => c.key === String(DOCTOR_ID))
     assert.equal(clinic.cashRuleCollectedSyp, 300_000)
     assert.equal(clinic.cashRuleConsumablesSyp, 50_000)
-    assert.equal(clinic.shareSyp, 83_333)
+    assert.equal(clinic.shareSyp, 75_000)
     assert.equal(decList.rows.filter((r) => r.kind === 'collection').length, 1)
 
     // 6) التقرير النهائي للمريض
-    const report = buildGeneralProceduresReport(plain.dentalChart)
+    const report = buildGeneralProceduresReport(plain.dentalChart, { sharePercentFor: () => 30 })
     assert.equal(report.totals.sessionCount, 2)
     assert.equal(report.totals.collectedSyp, 900_000)
     assert.equal(report.totals.remainingSyp, 300_000)
     assert.equal(report.totals.consumablesSyp, 150_000)
-    assert.equal(report.totals.commissionSyp, 166_667 + 83_333)
+    assert.equal(report.totals.commissionSyp, 150_000 + 75_000)
   })
 })
 

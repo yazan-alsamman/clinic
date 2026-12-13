@@ -15,6 +15,7 @@ export type NavKey =
   | 'dermatology_create_session'
   | 'dermatology_finance'
   | 'admin_skin_procedures'
+  | 'admin_skin_analytics'
   | 'admin_clinic_sessions'
   | 'admin_dental_clinics'
   | 'admin_dental_patients'
@@ -108,6 +109,16 @@ export interface Patient {
       packagePartialAreasAcknowledgedByReception?: number
     }>
   }>
+  /** ملخص الحساب المالي (لموظفي الاستقبال والإدارة) — نفس خدمة ملف المريض */
+  account?: PatientAccountBrief
+}
+
+export interface PatientAccountBrief {
+  totalSyp: number
+  paidSyp: number
+  remainingSyp: number
+  outstandingDebtUsd: number
+  prepaidCreditSyp: number
 }
 
 export interface LaserArea {

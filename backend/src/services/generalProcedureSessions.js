@@ -3,7 +3,10 @@
  *
  * القاعدة (commissionRule = 'cash_sessions_v1'):
  *   صافي الجلسة = المبلغ المحصّل فعلياً في الجلسة − مستهلكات تلك الجلسة
- *   عمولة الطبيب = صافي الجلسة ÷ 3 (ثلث بالضبط، لا 30٪ ولا 33.3٪)
+ *   عمولة الطبيب = صافي الجلسة × نسبة الطبيب المحددة له في إعدادات الحصص
+ *
+ * تصحيح (طلب د. الياس): الإجراء العام لا يُقسّم على ثلاثة إطلاقاً — كل طبيب بنسبته الخاصة،
+ * حتى لو كان المريض لديه حالة تقويم. التقسيم الثلاثي خاص بجلسات التقويم فقط (orthoSessions.js).
  *
  * - لكل جلسة مستهلكاتها؛ إضافة مستهلك لجلسة لا تغيّر أي جلسة أخرى.
  * - الدفعات تُربط بالجلسة التي حُصّلت فيها (sessionId)، والعمولة لا تُحسب على غير المحصّل.
@@ -16,8 +19,6 @@
 import mongoose from 'mongoose'
 
 export const GENERAL_PROCEDURE_COMMISSION_RULE = 'cash_sessions_v1'
-/** نسبة عمولة الطبيب في الإجراءات العامة: ثلث بالضبط */
-export const GENERAL_PROCEDURE_DOCTOR_SHARE_DENOMINATOR = 3
 
 const YMD = /^\d{4}-\d{2}-\d{2}$/
 
@@ -45,13 +46,19 @@ export function isCashSessionRule(tr) {
   return String(tr?.commissionRule || '') === GENERAL_PROCEDURE_COMMISSION_RULE
 }
 
+function clampPercent(p) {
+  const n = Number(p)
+  if (!Number.isFinite(n)) return 0
+  return Math.min(100, Math.max(0, n))
+}
+
 /**
- * عمولة الطبيب = الصافي ÷ 3، تُقرَّب مرة واحدة فقط على دقة العملة.
+ * عمولة الطبيب = الصافي × نسبة الطبيب ÷ 100، تُقرَّب مرة واحدة فقط على دقة العملة.
  * decimals = 0 لليرة (الدقة المعتمدة في النظام)، 2 للدولار.
  */
-export function doctorCommissionFromNet(net, { decimals = 0 } = {}) {
+export function doctorCommissionFromNet(net, { decimals = 0, sharePercent = 0 } = {}) {
   const f = 10 ** Math.max(0, Math.min(6, Math.trunc(Number(decimals) || 0)))
-  const v = Math.round(((Number(net) || 0) * f) / GENERAL_PROCEDURE_DOCTOR_SHARE_DENOMINATOR) / f
+  const v = Math.round(((Number(net) || 0) * f * clampPercent(sharePercent)) / 100) / f
   return Object.is(v, -0) ? 0 : v
 }
 
@@ -107,8 +114,8 @@ export function resolvePaymentSessionId(tr, payment) {
   return derived ? idOf(derived) : ''
 }
 
-function snapshotSessionFigures(tr, sessionId) {
-  const view = buildGeneralTreatmentSessionsView(tr)
+function snapshotSessionFigures(tr, sessionId, sharePercent = 0) {
+  const view = buildGeneralTreatmentSessionsView(tr, { sharePercent })
   const s = view.sessions.find((x) => x.id === sessionId)
   return {
     collectedSyp: s?.collectedSyp || 0,
@@ -208,7 +215,15 @@ export function addConsumable(
   tr,
   sessionId,
   input,
-  { actor = null, now = new Date(), businessDate, canCorrectClosed = false, reason = '', fallbackRate = 0 } = {},
+  {
+    actor = null,
+    now = new Date(),
+    businessDate,
+    canCorrectClosed = false,
+    reason = '',
+    fallbackRate = 0,
+    sharePercent = 0,
+  } = {},
 ) {
   if (!isCashSessionRule(tr)) throw httpError(400, 'هذا الإجراء مسجّل على القاعدة القديمة — لا يدعم المستهلكات لكل جلسة')
   const s = findSession(tr, sessionId)
@@ -221,7 +236,7 @@ export function addConsumable(
     if (!correctionReason) throw httpError(400, 'اذكر سبب تعديل مستهلكات جلسة مغلقة')
   }
   const correctionDate = ymd(businessDate) || ymd(now.toISOString())
-  const before = closed ? snapshotSessionFigures(tr, idOf(s)) : null
+  const before = closed ? snapshotSessionFigures(tr, idOf(s), sharePercent) : null
   if (!Array.isArray(s.consumables)) s.consumables = []
   const row = {
     _id: newObjectId(),
@@ -242,7 +257,7 @@ export function addConsumable(
   }
   s.consumables.push(row)
   if (closed) {
-    const after = snapshotSessionFigures(tr, idOf(s))
+    const after = snapshotSessionFigures(tr, idOf(s), sharePercent)
     if (!Array.isArray(s.adjustments)) s.adjustments = []
     s.adjustments.push({
       _id: newObjectId(),
@@ -275,7 +290,7 @@ export function removeConsumable(
   tr,
   sessionId,
   consumableId,
-  { actor = null, now = new Date(), businessDate, canCorrectClosed = false, reason = '' } = {},
+  { actor = null, now = new Date(), businessDate, canCorrectClosed = false, reason = '', sharePercent = 0 } = {},
 ) {
   const s = findSession(tr, sessionId)
   if (!s) throw httpError(404, 'الجلسة غير موجودة')
@@ -290,7 +305,7 @@ export function removeConsumable(
     if (!removalReason) throw httpError(400, 'اذكر سبب تعديل مستهلكات جلسة مغلقة')
   }
   const correctionDate = ymd(businessDate) || ymd(now.toISOString())
-  const before = closed ? snapshotSessionFigures(tr, idOf(s)) : null
+  const before = closed ? snapshotSessionFigures(tr, idOf(s), sharePercent) : null
   row.removedAt = now
   row.removedByUserId = actor?._id || null
   row.removedByName = actor?.name ? String(actor.name) : ''
@@ -298,7 +313,7 @@ export function removeConsumable(
   row.removedAfterClose = closed
   row.removedEffectiveDate = closed ? correctionDate : ''
   if (closed) {
-    const after = snapshotSessionFigures(tr, idOf(s))
+    const after = snapshotSessionFigures(tr, idOf(s), sharePercent)
     if (!Array.isArray(s.adjustments)) s.adjustments = []
     s.adjustments.push({
       _id: newObjectId(),
@@ -332,7 +347,7 @@ function consumableActive(c) {
  * عرض جلسات الإجراء العام: لكل جلسة المحصّل والمستهلكات والصافي والعمولة.
  * العرض تجميعي فقط — لا يُنشئ أي خصم إضافي.
  */
-export function buildGeneralTreatmentSessionsView(tr, { decimals = 0 } = {}) {
+export function buildGeneralTreatmentSessionsView(tr, { decimals = 0, sharePercent = 0 } = {}) {
   const sessions = sortedSessions(tr)
   const bySession = new Map(
     sessions.map((s) => [
@@ -411,7 +426,7 @@ export function buildGeneralTreatmentSessionsView(tr, { decimals = 0 } = {}) {
     v.collectedSyp = v.payments.reduce((a, p) => a + p.amountSyp, 0)
     v.consumablesSyp = (s.consumables || []).filter(consumableActive).reduce((a, c) => a + consumableCostSyp(c), 0)
     v.netSyp = v.collectedSyp - v.consumablesSyp
-    v.commissionSyp = doctorCommissionFromNet(v.netSyp, { decimals })
+    v.commissionSyp = doctorCommissionFromNet(v.netSyp, { decimals, sharePercent })
   }
   const list = sessions.map((s) => bySession.get(idOf(s)))
   const priceSyp = roundMoney(tr?.totalCostSyp) +
@@ -424,6 +439,8 @@ export function buildGeneralTreatmentSessionsView(tr, { decimals = 0 } = {}) {
   const netSyp = collectedSyp - consumablesSyp
   return {
     rule: isCashSessionRule(tr) ? GENERAL_PROCEDURE_COMMISSION_RULE : 'legacy',
+    /** نسبة الطبيب المعتمدة في الحساب (من إعدادات حصص الأطباء) */
+    sharePercent: clampPercent(sharePercent),
     sessions: list,
     unassignedPayments,
     totals: {
@@ -435,8 +452,8 @@ export function buildGeneralTreatmentSessionsView(tr, { decimals = 0 } = {}) {
       /** مجموع عمولات الجلسات كما تظهر في كل جلسة */
       sessionsCommissionSyp: list.reduce((a, s) => a + s.commissionSyp, 0),
       /** دفعات لم تُربط بجلسة: عمولتها تُحسب على المبلغ كاملاً بتاريخ الدفع */
-      unassignedCommissionSyp: doctorCommissionFromNet(unassignedSyp, { decimals }),
-      commissionSyp: doctorCommissionFromNet(netSyp, { decimals }),
+      unassignedCommissionSyp: doctorCommissionFromNet(unassignedSyp, { decimals, sharePercent }),
+      commissionSyp: doctorCommissionFromNet(netSyp, { decimals, sharePercent }),
     },
   }
 }
@@ -447,7 +464,7 @@ export function buildGeneralTreatmentSessionsView(tr, { decimals = 0 } = {}) {
  *   − كل مستهلك بتاريخ جلسته (أو بتاريخ التصحيح إن أضيف بعد الإغلاق)
  *   + عكس مستهلك حُذف بعد الإغلاق بتاريخ الحذف
  * مستهلك حُذف قبل الإغلاق لا أثر له إطلاقاً.
- * مجموع القيود ÷ 3 = عمولة الطبيب، فلا خصم مكرر ولا تغيير صامت للفترات السابقة.
+ * مجموع القيود × نسبة الطبيب = عمولته، فلا خصم مكرر ولا تغيير صامت للفترات السابقة.
  */
 export function generalTreatmentCommissionEntries(tr) {
   if (!isCashSessionRule(tr)) return []
@@ -508,7 +525,7 @@ export function generalTreatmentNetInRange(tr, from, to) {
  * التقرير النهائي للمريض (الإجراءات العامة): كل الجلسات بتواريخها، المحصّل والمستهلكات لكل جلسة،
  * الإجماليات، المتبقي، وعمولة كل جلسة. تجميع للعرض فقط — لا يُنشئ أي خصم.
  */
-export function buildGeneralProceduresReport(chart) {
+export function buildGeneralProceduresReport(chart, { sharePercentFor = () => 0 } = {}) {
   const treatments = []
   const totals = {
     priceSyp: 0,
@@ -525,7 +542,7 @@ export function buildGeneralProceduresReport(chart) {
       totals.legacyTreatmentCount += 1
       continue
     }
-    const view = buildGeneralTreatmentSessionsView(tr)
+    const view = buildGeneralTreatmentSessionsView(tr, { sharePercent: sharePercentFor(tr) })
     treatments.push({
       id: idOf(tr),
       procedureDescription: String(tr.procedureDescription || ''),

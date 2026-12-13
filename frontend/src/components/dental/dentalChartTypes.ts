@@ -104,6 +104,8 @@ export type GeneralTreatmentSession = {
 /** حساب الإجراء العام جلسةً جلسة (من الخادم) */
 export type GeneralTreatmentSessionsView = {
   rule: string
+  /** نسبة طبيب الإجراء من الإعدادات */
+  sharePercent?: number
   sessions: GeneralTreatmentSession[]
   unassignedPayments: { id: string; amountSyp: number; paidAt: string; note: string }[]
   totals: {
@@ -137,7 +139,7 @@ export type DentalToothTreatment = {
   generalAnesthesiaAmountSyp?: number
   generalAnesthesiaAmountUsd?: number
   generalAnesthesiaUsdSypRate?: number
-  /** '' = قاعدة قديمة، 'cash_sessions_v1' = (المحصّل في الجلسة − مستهلكاتها) ÷ 3 */
+  /** '' = قاعدة قديمة، 'cash_sessions_v1' = (المحصّل في الجلسة − مستهلكاتها) × نسبة الطبيب */
   commissionRule?: string
   /** للعرض فقط — يديره الخادم */
   sessionsView?: GeneralTreatmentSessionsView | null
@@ -208,10 +210,67 @@ export type DentalOrthoInstallment = {
 export type DentalOrthoSupply = {
   id?: string
   name: string
+  /** الكمية — المبلغ هو تكلفة السطر كاملة */
+  quantity?: number
   amountSyp: number
   amountUsd: number
   costUsdSypRate: number
   businessDate: string
+  /** جلسة التقويم (القسط) التي استُهلك فيها المستلزم */
+  installmentId?: string | null
+}
+
+export type OrthoSessionSupplyView = {
+  id: string
+  name: string
+  quantity: number
+  costSyp: number
+  unitCostSyp: number
+  businessDate: string
+  installmentId: string | null
+}
+
+export type OrthoSessionView = {
+  id: string
+  index: number
+  sessionDate: string
+  note: string
+  dueSyp: number
+  billingItemId: string | null
+  payments: { id: string; amountSyp: number; amountUsd: number; currency: 'syp' | 'usd'; paidAt: string; note: string }[]
+  collectedSyp: number
+  unpaidSyp: number
+  supplies: OrthoSessionSupplyView[]
+  suppliesSyp: number
+  netSyp: number
+  triSplitSyp: number[]
+  doctorShareSyp: number
+  clinicShareSyp: number
+  cumulativeCollectedSyp: number
+  remainingAfterSyp: number | null
+}
+
+/** السجل المالي لجلسات حالة تقويم (من الخادم — للعرض فقط) */
+export type OrthoCaseSessionsView = {
+  rule: 'ortho_sessions_v1' | 'legacy'
+  doctorSharePercent: number
+  sessions: OrthoSessionView[]
+  unlinkedSupplies: OrthoSessionSupplyView[]
+  totals: {
+    planSyp: number
+    totalValueSyp: number
+    billedSyp: number
+    collectedSyp: number
+    remainingSyp: number
+    unbilledPlanSyp: number
+    suppliesSyp: number
+    unlinkedSuppliesSyp: number
+    netSyp: number
+    triSplitSyp: number[]
+    doctorShareSyp: number
+    clinicShareSyp: number
+    sessionCount: number
+  }
 }
 
 export type DentalOrthodonticCase = {
@@ -228,6 +287,9 @@ export type DentalOrthodonticCase = {
   active: boolean
   installments: DentalOrthoInstallment[]
   supplies: DentalOrthoSupply[]
+  /** 'ortho_sessions_v1' = كل جلسة مستقلة: (المدفوع − مستلزماتها) بالتقسيم الثلاثي؛ فارغ = القاعدة القديمة */
+  commissionRule?: string
+  sessionsView?: OrthoCaseSessionsView | null
 }
 
 export type ChartTool =
@@ -356,9 +418,37 @@ export function treatmentEffectiveTotalSyp(t: DentalToothTreatment, fallbackRate
   return syp + fromUsd
 }
 
+/**
+ * معرّف مؤقت ثابت لإجراء جديد (يُرسل للخادم كمفتاح عميل clientKey).
+ * إعادة إرسال نفس الإجراء قبل وصول _id من الخادم تُطابق به ولا تُنشئ إجراءً مكرراً.
+ */
+export function newClientKey(prefix = 't'): string {
+  const c = (globalThis as { crypto?: Crypto }).crypto
+  const rand =
+    c && typeof c.randomUUID === 'function'
+      ? c.randomUUID()
+      : `${Date.now()}-${Math.random().toString(36).slice(2)}-${Math.random().toString(36).slice(2)}`
+  return `${prefix}-${rand}`
+}
+
+/** معرّف بصيغة ObjectId يولّده المتصفح لسجل جديد (جلسة تقويم…) ليُربط به ما يُضاف معه في نفس الحفظ */
+export function newObjectIdHex(): string {
+  const ts = Math.floor(Date.now() / 1000).toString(16).padStart(8, '0')
+  let rest = ''
+  const c = (globalThis as { crypto?: Crypto }).crypto
+  if (c && typeof c.getRandomValues === 'function') {
+    const bytes = new Uint8Array(8)
+    c.getRandomValues(bytes)
+    rest = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('')
+  } else {
+    for (let i = 0; i < 16; i++) rest += Math.floor(Math.random() * 16).toString(16)
+  }
+  return ts + rest
+}
+
 export function emptyTreatment(): DentalToothTreatment {
   return {
-    id: `t-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+    id: newClientKey('t'),
     procedureDescription: '',
     totalCostSyp: 0,
     totalCostUsd: 0,
@@ -617,7 +707,8 @@ export function installmentEffectiveTotalSyp(
 
 export function emptyOrthoInstallment(): DentalOrthoInstallment {
   return {
-    id: `oi-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+    /** معرّف بصيغة الخادم حتى تُربط مستلزمات الجلسة بها في نفس الحفظ */
+    id: newObjectIdHex(),
     amountSyp: 0,
     amountUsd: 0,
     costUsdSypRate: 0,
@@ -709,13 +800,16 @@ export function normalizeOrthoSupply(
   if (!(amountUsd > 0)) costUsdSypRate = 0
   let businessDate = String(raw?.businessDate || '').trim().slice(0, 10)
   if (!/^\d{4}-\d{2}-\d{2}$/.test(businessDate)) businessDate = todayIsoDateLocal()
+  const quantity = Math.max(0, Math.round((Number(raw?.quantity) || 0) * 1000) / 1000) || 1
   return {
     id: raw?.id ? String(raw.id) : undefined,
     name: String(raw?.name || ''),
+    quantity,
     amountSyp,
     amountUsd,
     costUsdSypRate,
     businessDate,
+    installmentId: raw?.installmentId ? String(raw.installmentId) : null,
   }
 }
 
@@ -768,6 +862,8 @@ export function normalizeOrthodonticCase(
     supplies: (raw?.supplies || [])
       .map((x) => normalizeOrthoSupply(x, fallbackRate))
       .filter(orthoSupplyHasData),
+    commissionRule: String(raw?.commissionRule || ''),
+    sessionsView: raw?.sessionsView ?? null,
   }
 }
 
